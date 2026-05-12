@@ -1,0 +1,11 @@
+ifcopenshell
+neo4j
+networkx
+numpy
+openai
+openpyxl
+python-dotenv
+rank-bm25
+regex
+streamlit
+tqdm

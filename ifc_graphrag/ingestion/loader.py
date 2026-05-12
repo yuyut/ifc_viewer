@@ -1,0 +1,198 @@
+import os
+import sys
+import re
+from pathlib import Path
+from typing import Dict, List, Any
+
+from neo4j import GraphDatabase
+from neo4j.exceptions import AuthError, ServiceUnavailable
+from tqdm import tqdm
+
+from ifc_graphrag.constants import GRAPH_LABELS, RELATIONSHIP_TYPES
+
+_VALID_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_cypher_name(name: str, allowed: set[str], kind: str) -> str:
+    """
+    Neo4j labels and relationship types cannot be parameterized,
+    so they must be validated before string interpolation.
+    """
+    if not name:
+        raise ValueError(f"Empty {kind} is not allowed.")
+
+    if not _VALID_NAME_RE.match(name):
+        raise ValueError(f"Invalid {kind}: {name}")
+
+    if name not in allowed:
+        raise ValueError(f"Unsupported {kind}: {name}")
+
+    return name
+
+
+def clean_properties(properties: Dict[str, Any]) -> Dict[str, Any]:
+    """Strips None and nested dicts — Neo4j only accepts primitive values and flat lists."""
+    cleaned: Dict[str, Any] = {}
+
+    for key, value in properties.items():
+        if value is None:
+            continue
+
+        if isinstance(value, (str, int, float, bool)):
+            cleaned[key] = value
+
+        elif isinstance(value, list):
+            cleaned[key] = [
+                item for item in value
+                if isinstance(item, (str, int, float, bool))
+            ]
+
+        else:
+            cleaned[key] = str(value)
+
+    return cleaned
+
+
+class Neo4jLoader:
+    def __init__(self, uri: str, username: str, password: str, database: str = "neo4j"):
+        self.driver = GraphDatabase.driver(uri, auth=(username, password))
+        self.database = database
+
+    def close(self):
+        self.driver.close()
+
+    def verify_connection(self):
+        self.driver.verify_connectivity()
+
+    def clear_database(self):
+        with self.driver.session(database=self.database) as session:
+            session.run("MATCH (n) DETACH DELETE n")
+
+    def create_constraints(self):
+        queries = [
+            "CREATE CONSTRAINT graphnode_id_unique IF NOT EXISTS FOR (n:GraphNode) REQUIRE n.id IS UNIQUE",
+            "CREATE CONSTRAINT element_global_id_unique IF NOT EXISTS FOR (e:Element) REQUIRE e.global_id IS UNIQUE",
+            "CREATE CONSTRAINT storey_global_id_unique IF NOT EXISTS FOR (s:Storey) REQUIRE s.global_id IS UNIQUE",
+            "CREATE CONSTRAINT material_id_unique IF NOT EXISTS FOR (m:Material) REQUIRE m.id IS UNIQUE",
+            "CREATE CONSTRAINT property_id_unique IF NOT EXISTS FOR (p:Property) REQUIRE p.id IS UNIQUE",
+            "CREATE CONSTRAINT quantity_id_unique IF NOT EXISTS FOR (q:Quantity) REQUIRE q.id IS UNIQUE",
+        ]
+
+        with self.driver.session(database=self.database) as session:
+            for query in queries:
+                session.run(query)
+
+    def create_indexes(self):
+        queries = [
+            "CREATE INDEX element_category_index IF NOT EXISTS FOR (e:Element) ON (e.category)",
+            "CREATE INDEX element_storey_name_index IF NOT EXISTS FOR (e:Element) ON (e.storey_name)",
+            "CREATE INDEX property_full_name_index IF NOT EXISTS FOR (p:Property) ON (p.full_name)",
+            "CREATE INDEX property_name_index IF NOT EXISTS FOR (p:Property) ON (p.name)",
+            "CREATE INDEX quantity_full_name_index IF NOT EXISTS FOR (q:Quantity) ON (q.full_name)",
+            "CREATE INDEX quantity_name_index IF NOT EXISTS FOR (q:Quantity) ON (q.name)",
+            "CREATE INDEX material_name_index IF NOT EXISTS FOR (m:Material) ON (m.name)",
+        ]
+
+        with self.driver.session(database=self.database) as session:
+            for query in queries:
+                session.run(query)
+
+    def load_graph(self, graph_data: Dict[str, List[Dict[str, Any]]]):
+        nodes = graph_data.get("nodes", [])
+        relationships = graph_data.get("relationships", [])
+
+        with self.driver.session(database=self.database) as session:
+            for node in tqdm(nodes, desc="Loading nodes", unit="node"):
+                session.execute_write(self._create_node, node)
+
+            for rel in tqdm(relationships, desc="Loading relationships", unit="rel"):
+                session.execute_write(self._create_relationship, rel)
+
+    @staticmethod
+    def _create_node(tx, node: Dict[str, Any]):
+        node_id = node["id"]
+        main_label = validate_cypher_name(node["label"], GRAPH_LABELS, "label")
+
+        extra_labels = node.get("extra_labels", [])
+        validated_extra_labels = [
+            validate_cypher_name(label, GRAPH_LABELS, "label")
+            for label in extra_labels
+        ]
+
+        labels = list(dict.fromkeys(["GraphNode"] + validated_extra_labels + [main_label]))
+        label_expr = ":".join(labels)
+
+        properties = clean_properties(node.get("properties", {}))
+
+        tx.run(
+            f"MERGE (n:{label_expr} {{id: $id}}) SET n += $properties",
+            id=node_id,
+            properties=properties,
+        )
+
+    @staticmethod
+    def _create_relationship(tx, rel: Dict[str, Any]):
+        start_id = rel["start_id"]
+        end_id = rel["end_id"]
+        rel_type = validate_cypher_name(rel["type"], RELATIONSHIP_TYPES, "relationship type")
+        properties = clean_properties(rel.get("properties", {}))
+
+        tx.run(
+            f"MATCH (a:GraphNode {{id: $start_id}}) "
+            f"MATCH (b:GraphNode {{id: $end_id}}) "
+            f"MERGE (a)-[r:{rel_type}]->(b) "
+            f"SET r += $properties",
+            start_id=start_id,
+            end_id=end_id,
+            properties=properties,
+        )
+
+
+if __name__ == "__main__":
+    from ifc_graphrag.config import Config
+    from ifc_graphrag.ingestion.parser import IFCParser
+    from ifc_graphrag.ingestion.builder import IFCGraphBuilder
+
+    cfg = Config.from_env()
+
+    if not cfg.neo4j_password:
+        print("NEO4J_PASSWORD is not set in .env", file=sys.stderr)
+        sys.exit(1)
+
+    loader = Neo4jLoader(
+        uri=cfg.neo4j_uri,
+        username=cfg.neo4j_user,
+        password=cfg.neo4j_password,
+        database=cfg.neo4j_database,
+    )
+
+    try:
+        loader.verify_connection()
+    except ServiceUnavailable:
+        loader.close()
+        print(f"Could not connect to Neo4j at {cfg.neo4j_uri}.", file=sys.stderr)
+        sys.exit(1)
+    except AuthError:
+        loader.close()
+        print(f"Neo4j rejected the credentials for user '{cfg.neo4j_user}'.", file=sys.stderr)
+        sys.exit(1)
+
+    parser = IFCParser("data\\FG_Y26_AR.ifc")
+    parsed_data = parser.parse_all()
+
+    graph_builder = IFCGraphBuilder(parsed_data)
+    graph_data = graph_builder.build()
+
+    try:
+        loader.clear_database()
+        loader.create_constraints()
+        loader.create_indexes()
+        loader.load_graph(graph_data)
+
+        cache_path = Path(".schema_cache.json")
+        if cache_path.exists():
+            cache_path.unlink()
+            print("Schema cache cleared.")
+
+    finally:
+        loader.close()

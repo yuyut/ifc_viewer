@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+import streamlit as st
+from dotenv import load_dotenv
+from neo4j import GraphDatabase
+from neo4j.exceptions import AuthError, ServiceUnavailable
+
+from ifc_graphrag.config import Config
+
+load_dotenv()
+
+st.set_page_config(
+    page_title="IFC GraphRAG",
+    page_icon="🏗️",
+    layout="wide",
+)
+
+
+def _cfg(key: str, default: str = "") -> str:
+    """Read from Streamlit secrets first, then .env / environment."""
+    try:
+        return st.secrets.get(key, os.getenv(key, default))
+    except Exception:
+        return os.getenv(key, default)
+
+
+def _get(key, default=None):
+    return st.session_state.get(key, default)
+
+
+def _set(key, value):
+    st.session_state[key] = value
+
+
+if _get("driver") is None and _get("connection_error") is None:
+    cfg = Config(
+        neo4j_uri=_cfg("NEO4J_URI", "bolt://localhost:7687"),
+        neo4j_user=_cfg("NEO4J_USER", "neo4j"),
+        neo4j_password=_cfg("NEO4J_PASSWORD", ""),
+        neo4j_database=_cfg("NEO4J_DATABASE", "neo4j"),
+        llm_model=_cfg("GROQ_MODEL", "llama-3.1-8b-instant"),
+        llm_base_url=_cfg("LLM_BASE_URL", "https://api.groq.com/openai/v1"),
+        llm_api_key=_cfg("GROQ_API_KEY", ""),
+    )
+
+    if not cfg.neo4j_password:
+        _set("connection_error", "NEO4J_PASSWORD is not set in .env or Streamlit secrets.")
+    else:
+        try:
+            driver = GraphDatabase.driver(cfg.neo4j_uri, auth=(cfg.neo4j_user, cfg.neo4j_password))
+            driver.verify_connectivity()
+            _set("driver", driver)
+            _set("cfg", cfg)
+        except ServiceUnavailable:
+            _set("connection_error", f"Cannot reach Neo4j at {cfg.neo4j_uri}.")
+        except AuthError:
+            _set("connection_error", f"Authentication failed for user '{cfg.neo4j_user}'.")
+        except Exception as exc:
+            _set("connection_error", str(exc))
+
+
+with st.sidebar:
+    st.title("IFC GraphRAG")
+    st.divider()
+
+    err = _get("connection_error")
+    driver = _get("driver")
+    cfg: Config = _get("cfg")
+
+    if err:
+        st.error(f"**Neo4j** — {err}")
+    elif driver:
+        st.success("**Neo4j** connected")
+        st.caption(cfg.neo4j_uri if cfg else "")
+
+    st.divider()
+    st.caption("Connection and LLM settings are read from `.env` / Streamlit secrets.")
+
+
+tab_ingest, tab_query = st.tabs(["Ingest IFC", "Query"])
+
+
+with tab_ingest:
+    st.header("Ingest an IFC file")
+    st.caption(
+        "Parses the IFC file, runs semantic enrichment, "
+        "builds the graph, and loads it into Neo4j."
+    )
+
+    if driver and cfg:
+        try:
+            with driver.session(database=cfg.neo4j_database) as _s:
+                _counts = _s.run(
+                    "MATCH (e:Element) "
+                    "RETURN e.category AS category, count(*) AS n "
+                    "ORDER BY n DESC"
+                ).data()
+            _total = sum(r["n"] for r in _counts)
+            if _total > 0:
+                _label_summary = ", ".join(f"{r['category']} ({r['n']})" for r in _counts[:6])
+                st.success(
+                    f"**Database already contains {_total} elements** — "
+                    f"{_label_summary}. "
+                    "You can skip ingestion and go straight to the **Query** tab."
+                )
+            else:
+                st.warning("The database is empty — upload an IFC file to get started.")
+        except Exception:
+            pass
+
+    st.info(
+        "⏳ Large models (500+ elements) can take **2–5 minutes** to ingest. "
+        "The step-by-step status below will update as each stage completes."
+    )
+
+    uploaded_file = st.file_uploader("Choose an IFC file", type=["ifc"])
+    clear_db = st.checkbox("Clear existing data before loading", value=True)
+
+    ingest_btn = st.button(
+        "Ingest",
+        disabled=(uploaded_file is None or driver is None),
+        use_container_width=True,
+        type="primary",
+    )
+
+    if driver is None and not _get("connection_error"):
+        st.warning("Neo4j is not connected (see sidebar).")
+    elif _get("connection_error"):
+        st.error(_get("connection_error"))
+    elif uploaded_file is None:
+        st.info("Upload an IFC file to enable ingestion.")
+
+    if ingest_btn and uploaded_file and driver and cfg:
+        with st.status("Running ingestion pipeline…", expanded=True) as status:
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".ifc", delete=False) as tmp:
+                    tmp.write(uploaded_file.getbuffer())
+                    tmp_path = tmp.name
+
+                st.write("**Step 1 / 4** — Parsing IFC…")
+                from ifc_graphrag.ingestion.parser import IFCParser
+                parser = IFCParser(tmp_path)
+                parsed_data = parser.parse_all()
+                el_count = len(parsed_data.get("elements", []))
+                st.write(f"  {el_count} elements, {len(parsed_data.get('storeys', []))} storeys.")
+
+                st.write("**Step 2 / 4** — Building graph (+ semantic enrichment)…")
+                from ifc_graphrag.ingestion.builder import IFCGraphBuilder
+                graph_builder = IFCGraphBuilder(parsed_data)
+                graph_data = graph_builder.build()
+                st.write(f"  {len(graph_data['nodes'])} nodes, {len(graph_data['relationships'])} relationships.")
+
+                st.write("**Step 3 / 4** — Loading into Neo4j…")
+                from ifc_graphrag.ingestion.loader import Neo4jLoader
+                loader = Neo4jLoader(
+                    uri=cfg.neo4j_uri,
+                    username=cfg.neo4j_user,
+                    password=cfg.neo4j_password,
+                    database=cfg.neo4j_database,
+                )
+                if clear_db:
+                    loader.clear_database()
+                loader.create_constraints()
+                loader.create_indexes()
+                loader.load_graph(graph_data)
+                loader.close()
+
+                st.write("**Step 4 / 4** — Clearing schema cache…")
+                cache = Path(".schema_cache.json")
+                if cache.exists():
+                    cache.unlink()
+                _set("engine", None)
+
+                Path(tmp_path).unlink(missing_ok=True)
+                status.update(label="Ingestion complete!", state="complete")
+                st.success(
+                    f"Loaded **{el_count}** elements into Neo4j. "
+                    "Switch to the **Query** tab to explore."
+                )
+
+            except Exception as exc:
+                status.update(label="Ingestion failed", state="error")
+                st.error(str(exc))
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+
+with tab_query:
+    st.header("Natural language query")
+
+    if driver is None:
+        st.warning("Neo4j is not connected (see sidebar).")
+    else:
+        if _get("engine") is None:
+            try:
+                from ifc_graphrag.query.engine import QueryEngine
+                engine = QueryEngine(
+                    driver=driver,
+                    database=cfg.neo4j_database,
+                    llm_model=cfg.llm_model,
+                    llm_base_url=cfg.llm_base_url,
+                    llm_api_key=cfg.llm_api_key,
+                )
+                _set("engine", engine)
+            except Exception as exc:
+                st.error(f"Failed to initialise query engine: {exc}")
+                engine = None
+        else:
+            engine = _get("engine")
+
+        question = st.text_input(
+            "Ask a question about the building",
+            placeholder="e.g. Which walls use concrete? / 哪些牆使用混凝土?",
+        )
+
+        run_btn = st.button(
+            "Run query",
+            disabled=(not question or engine is None),
+            type="primary",
+        )
+
+        if run_btn and question and engine:
+            with st.spinner("Running…"):
+                try:
+                    result = engine.run(question)
+                except Exception as exc:
+                    st.error(str(exc))
+                    result = None
+
+            if result:
+                col1, col2 = st.columns([3, 1])
+                with col1:
+                    st.caption(
+                        f"Intent: **{result.intent.intent.value}** "
+                        f"(confidence {result.intent.confidence})"
+                    )
+                with col2:
+                    if result.needs_vector_search:
+                        st.warning("Needs vector search")
+
+                if result.cypher:
+                    with st.expander("Generated Cypher", expanded=False):
+                        st.code(result.cypher, language="cypher")
+
+                for w in result.validation.warnings:
+                    st.warning(w)
+
+                if result.error:
+                    st.error(result.error)
+                elif result.message:
+                    st.info(result.message)
+
+                if result.records:
+                    st.success(f"{len(result.records)} row(s) returned.")
+                    st.dataframe(result.records, use_container_width=True)
+                elif not result.error:
+                    st.info("Query ran successfully but returned no rows.")
+
+                history = _get("history", [])
+                history.insert(0, {
+                    "question": question,
+                    "intent": result.intent.intent.value,
+                    "rows": len(result.records),
+                    "error": result.error or "",
+                })
+                _set("history", history[:20])
+
+        history = _get("history", [])
+        if history:
+            st.divider()
+            with st.expander(f"Query history ({len(history)} recent)", expanded=False):
+                st.dataframe(history, use_container_width=True)

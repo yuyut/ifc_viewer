@@ -1,0 +1,10 @@
+.env
+.streamlit/secrets.toml
+.venv/
+__pycache__/
+*.pyc
+.schema_cache.json
+data/
+Microsoft/
+Thumbs.db
+*.ifc
