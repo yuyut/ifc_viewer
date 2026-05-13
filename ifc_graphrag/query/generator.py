@@ -225,15 +225,18 @@ class LLMQueryGenerator:
         Element.name_contains keywords → OR toLower(e.name) CONTAINS 'kw'. Never use generic type words (wall, slab…) as CONTAINS keywords.
         - After WITH, only listed variables are in scope — aggregate with COLLECT before WITH if needed.
         - Don't mix lookup types: material query → Material traversal; property query → Property traversal.
+        - For queries that return individual elements (not pure aggregations like COUNT(*)), always include
+          the element's global_id in the RETURN clause (e.g. RETURN e.global_id, e.name, ...).
+          This enables 3D highlighting. Skip global_id only when the query is purely about counts or statistics.
 
         sem_* (prefer when available):
         Q: Which walls are external?
         MATCH (w:Wall) WHERE w.sem_is_external = true
-        RETURN w.name, w.sem_is_external_conf AS confidence ORDER BY w.name LIMIT 50
+        RETURN w.global_id, w.name, w.sem_is_external_conf AS confidence ORDER BY w.name LIMIT 50
 
         Q: Which walls use concrete?
         MATCH (w:Wall) WHERE w.sem_material IN ['concrete','reinforced_concrete','cast_in_place_concrete']
-        RETURN w.name, w.sem_material AS material ORDER BY w.name LIMIT 50
+        RETURN w.global_id, w.name, w.sem_material AS material ORDER BY w.name LIMIT 50
 
         Fallback (when sem_* absent):
         Q: Which walls are external?
@@ -241,12 +244,12 @@ class LLMQueryGenerator:
         WITH w, COLLECT(p) AS props
         WHERE ANY(p IN props WHERE toLower(p.name)='isexternal' AND toLower(toString(p.value))='true')
         OR toLower(w.name) CONTAINS '外牆'
-        RETURN w.name ORDER BY w.name LIMIT 50
+        RETURN w.global_id, w.name ORDER BY w.name LIMIT 50
 
         Q: Which walls use concrete?
         MATCH (w:Wall)-[:HAS_MATERIAL]->(m:Material)
         WHERE m.name IN ['混凝土','混凝土，現場澆注'] OR toLower(w.name) CONTAINS 'rc'
-        RETURN w.name, COLLECT(DISTINCT m.name) AS materials ORDER BY w.name LIMIT 50
+        RETURN w.global_id, w.name, COLLECT(DISTINCT m.name) AS materials ORDER BY w.name LIMIT 50
         """.strip()
 
     def _build_prompt(self, question: str, schema_context, resolved_values: Optional[dict] = None) -> str:

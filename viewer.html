@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #1a1a2e; }
+  #c { display: block; }
+  #status {
+    position: absolute; top: 8px; left: 8px;
+    background: rgba(0,0,0,.65); color: #ccc;
+    font: 11px/1.6 monospace; padding: 3px 10px; border-radius: 4px;
+    pointer-events: none;
+  }
+  #info {
+    position: absolute; bottom: 8px; left: 8px;
+    background: rgba(0,0,0,.65); color: #f90;
+    font: 11px/1.6 monospace; padding: 3px 10px; border-radius: 4px;
+    display: none; pointer-events: none;
+  }
+  #hint {
+    position: absolute; bottom: 8px; right: 8px;
+    color: #444; font: 10px monospace; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="status">Building scene…</div>
+<div id="info"></div>
+<div id="hint">drag · scroll · right-drag</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.135.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.135.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+const GLOBAL_IDS = __GLOBAL_IDS__;
+const ELEMENTS   = __GEOMETRY_JSON__;
+
+const W = window.innerWidth, H = window.innerHeight;
+
+// ── Three.js setup ────────────────────────────────────────────────
+const canvas   = document.getElementById('c');
+canvas.width   = W;
+canvas.height  = H;
+
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(W, H);
+
+const scene  = new THREE.Scene();
+scene.background = new THREE.Color(0x1a1a2e);
+
+const camera = new THREE.PerspectiveCamera(60, W / H, 0.01, 500000);
+const controls = new THREE.OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.1;
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.5));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.position.set(50, 100, 50);
+scene.add(sun);
+scene.add(new THREE.GridHelper(1000, 50, 0x2a2a4a, 0x2a2a4a));
+
+window.addEventListener('resize', () => {
+  const W2 = window.innerWidth, H2 = window.innerHeight;
+  renderer.setSize(W2, H2);
+  camera.aspect = W2 / H2;
+  camera.updateProjectionMatrix();
+});
+
+// ── Build geometry from pre-extracted JSON ────────────────────────
+// IFC is Z-up; Three.js is Y-up — rotate the building group
+const building = new THREE.Group();
+building.rotation.x = -Math.PI / 2;
+scene.add(building);
+
+const gidSet  = new Set(GLOBAL_IDS);
+const hasHits = gidSet.size > 0;
+
+const MAT_HIT  = new THREE.MeshPhongMaterial({ color: 0xff7700, side: THREE.DoubleSide });
+const MAT_GREY = new THREE.MeshPhongMaterial({
+  color: 0x999999, transparent: true, opacity: 0.2,
+  side: THREE.DoubleSide, depthWrite: false,
+});
+
+let hitCount = 0;
+
+for (const el of ELEMENTS) {
+  const isHit = gidSet.has(el.guid);
+  if (isHit) hitCount++;
+
+  const bg = new THREE.BufferGeometry();
+  bg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(el.verts), 3));
+  bg.setIndex(new THREE.BufferAttribute(new Uint32Array(el.faces), 1));
+  bg.computeVertexNormals();
+
+  let mat;
+  if (isHit) {
+    mat = MAT_HIT;
+  } else if (hasHits) {
+    mat = MAT_GREY;
+  } else {
+    const c = el.color || [0.7, 0.7, 0.7];
+    mat = new THREE.MeshPhongMaterial({
+      color: new THREE.Color(c[0], c[1], c[2]),
+      side: THREE.DoubleSide,
+    });
+  }
+
+  building.add(new THREE.Mesh(bg, mat));
+}
+
+// ── Fit camera to model ───────────────────────────────────────────
+// setFromObject traverses children and applies world transforms (incl. the rotation above).
+building.updateWorldMatrix(true, true);
+const worldBox = new THREE.Box3().setFromObject(building);
+
+if (!worldBox.isEmpty()) {
+  const ctr  = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  worldBox.getCenter(ctr);
+  worldBox.getSize(size);
+  const r = Math.max(size.x, size.y, size.z);
+  camera.position.set(ctr.x + r, ctr.y + r * 0.6, ctr.z + r);
+  camera.lookAt(ctr);
+  controls.target.copy(ctr);
+  controls.update();
+}
+
+document.getElementById('status').textContent = '';
+if (hitCount > 0) {
+  const el = document.getElementById('info');
+  el.style.display = 'block';
+  el.textContent   = hitCount + ' element(s) highlighted';
+}
+
+// ── Render loop ───────────────────────────────────────────────────
+(function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+})();
+</script>
+</body>
+</html>

@@ -8,3 +8,4 @@ data/
 Microsoft/
 Thumbs.db
 *.ifc
+!data/ifc_sample.ifc

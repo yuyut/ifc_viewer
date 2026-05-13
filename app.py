@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from neo4j import GraphDatabase
 from neo4j.exceptions import AuthError, ServiceUnavailable
@@ -34,6 +36,81 @@ def _get(key, default=None):
 
 def _set(key, value):
     st.session_state[key] = value
+
+
+# ── IFC viewer helpers ────────────────────────────────────────────────────────
+
+_SAMPLE_IFC = Path("data/ifc_sample.ifc")
+
+
+@st.cache_data
+def _load_geometry_json(path: str) -> str | None:
+    """Extract element geometry from IFC server-side via ifcopenshell.geom → JSON for Three.js."""
+    try:
+        import ifcopenshell
+        import ifcopenshell.geom
+
+        model    = ifcopenshell.open(path)
+        settings = ifcopenshell.geom.settings()
+        settings.set(settings.USE_WORLD_COORDS, True)
+
+        elements = []
+        for product in model.by_type("IfcProduct"):
+            guid = getattr(product, "GlobalId", None)
+            if not guid:
+                continue
+            try:
+                shape = ifcopenshell.geom.create_shape(settings, product)
+                geo   = shape.geometry
+                if not geo.verts:
+                    continue
+                entry: dict = {
+                    "guid":  guid,
+                    "verts": [round(v, 4) for v in geo.verts],
+                    "faces": list(geo.faces),
+                }
+                try:
+                    if geo.materials:
+                        m = geo.materials[0]
+                        entry["color"] = [round(m.diffuse.r, 3), round(m.diffuse.g, 3), round(m.diffuse.b, 3)]
+                except Exception:
+                    pass
+                elements.append(entry)
+            except Exception:
+                pass
+
+        return json.dumps(elements)
+    except Exception:
+        return None
+
+
+def _extract_global_ids(records: list[dict]) -> list[str]:
+    """Pull IFC GlobalId strings out of Neo4j result records regardless of key naming."""
+    ids: set[str] = set()
+    for record in records:
+        for key, val in record.items():
+            k = key.lower().replace(".", "").replace("_", "").replace(" ", "")
+            if "globalid" in k and isinstance(val, str) and val:
+                ids.add(val)
+            elif not isinstance(val, (str, int, float, bool, type(None))):
+                try:
+                    gid = val.get("global_id") if hasattr(val, "get") else None
+                    if isinstance(gid, str) and gid:
+                        ids.add(gid)
+                except Exception:
+                    pass
+    return sorted(ids)
+
+
+_VIEWER_HTML = Path("viewer.html").read_text(encoding="utf-8")
+
+
+def _ifc_viewer_html(geometry_json: str, global_ids: list[str]) -> str:
+    return (
+        _VIEWER_HTML
+        .replace("__GLOBAL_IDS__",    json.dumps(global_ids))
+        .replace("__GEOMETRY_JSON__", geometry_json)
+    )
 
 
 if _get("driver") is None and _get("connection_error") is None:
@@ -262,6 +339,9 @@ with tab_query:
                 elif not result.error:
                     st.info("Query ran successfully but returned no rows.")
 
+                # Store GlobalIds for 3D viewer
+                _set("viewer_gids", _extract_global_ids(result.records))
+
                 history = _get("history", [])
                 history.insert(0, {
                     "question": question,
@@ -276,3 +356,28 @@ with tab_query:
             st.divider()
             with st.expander(f"Query history ({len(history)} recent)", expanded=False):
                 st.dataframe(history, use_container_width=True)
+
+        # ── 3D Viewer ─────────────────────────────────────────────────────────
+        st.divider()
+        show_viewer = st.checkbox(
+            "Show 3D Viewer (ifc_sample.ifc)",
+            value=_get("show_viewer", False),
+            key="show_viewer_cb",
+        )
+        _set("show_viewer", show_viewer)
+
+        if show_viewer:
+            with st.spinner("Extracting geometry…"):
+                geom_json = _load_geometry_json(str(_SAMPLE_IFC))
+            if geom_json is None:
+                st.error(f"Geometry extraction failed — check that {_SAMPLE_IFC} exists and ifcopenshell.geom is available.")
+            else:
+                gids = _get("viewer_gids", [])
+                if gids:
+                    st.caption(f"Highlighting **{len(gids)}** element(s) from last query.")
+                else:
+                    st.caption(
+                        "Full model — no element `global_id`s in last result. "
+                        "Run a query that returns individual elements to highlight them."
+                    )
+                components.html(_ifc_viewer_html(geom_json, gids), height=570, scrolling=False)
