@@ -4,7 +4,7 @@
 __pycache__/
 *.pyc
 .schema_cache.json
-data/
+data/*
 Microsoft/
 Thumbs.db
 *.ifc
