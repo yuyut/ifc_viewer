@@ -106,15 +106,21 @@ Every `sem_*` field has a `sem_*_conf` (0–1), `sem_*_src` (provenance), and op
 
 ## Setup
 
-```bash
+### Create Virtual Enviroment
+
+```cmd
+python -m venv .venv
+call .venv\Scripts\activate.bat
 pip install -r requirements.txt
 ```
 
-Create `.env`:
+### Create `.env`:
+
+#### Using Groq
 
 ```dotenv
-GROQ_API_KEY=your_groq_api_key
-GROQ_MODEL=llama-3.1-8b-instant
+LLM_API_KEY=your_LLM_API_KEY
+LLM_MODEL=llama-3.1-8b-instant
 LLM_BASE_URL=https://api.groq.com/openai/v1
 
 NEO4J_URI=bolt://localhost:7687
@@ -123,13 +129,43 @@ NEO4J_PASSWORD=your_password
 NEO4J_DATABASE=neo4j
 ```
 
-Neo4j via Docker:
+#### Using Ollama
+
+```dotenv
+# ── Neo4j ──────────────────────────────────
+NEO4J_URI=bolt://localhost:7687
+NEO4J_USER=neo4j
+NEO4J_PASSWORD=your_password
+NEO4J_DATABASE=neo4j
+
+# ── Ollama ─────────────────────────────────
+LLM_MODEL=gemma4:latest
+LLM_BASE_URL=http://localhost:11434/v1/
+LLM_API_KEY=ollama
+```
+
+### Configuring Neo4j (Docker)
+
+#### Simple
+
+This is the simplest method to get neo4j up and running, but it uses the community build, which limits you to a single user graph database name neo4j
 
 ```bash
 docker run --name ifc-neo4j \
   -p 7474:7474 -p 7687:7687 \
   -e NEO4J_AUTH=neo4j/your_password \
   neo4j:latest
+```
+
+#### Enterprise
+
+This is a slightly more complicated configuration, using enterprise build of neo4j, which allows for multiple user graph databases.
+
+Configure `neo4j_auth.txt` before running the following command
+
+```cmd
+cd neo4j
+docker compose up -d
 ```
 
 ---
@@ -141,6 +177,8 @@ docker run --name ifc-neo4j \
 ```bash
 streamlit run app.py
 ```
+
+OR simply run `start.bat`
 
 **Ingest from the CLI:**
 

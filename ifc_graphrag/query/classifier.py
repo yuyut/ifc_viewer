@@ -182,9 +182,9 @@ class IntentClassifier:
         self._client: Optional[OpenAI] = None
         self._model: Optional[str] = None
 
-        resolved_key = api_key or os.getenv("GROQ_API_KEY")
+        resolved_key = api_key or os.getenv("LLM_API_KEY")
         if resolved_key:
-            self._model = model or os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+            self._model = model or os.getenv("LLM_MODEL", "llama-3.1-8b-instant")
             self._client = OpenAI(
                 base_url=base_url or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1"),
                 api_key=resolved_key,

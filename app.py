@@ -119,9 +119,9 @@ if _get("driver") is None and _get("connection_error") is None:
         neo4j_user=_cfg("NEO4J_USER", "neo4j"),
         neo4j_password=_cfg("NEO4J_PASSWORD", ""),
         neo4j_database=_cfg("NEO4J_DATABASE", "neo4j"),
-        llm_model=_cfg("GROQ_MODEL", "llama-3.1-8b-instant"),
+        llm_model=_cfg("LLM_MODEL", "llama-3.1-8b-instant"),
         llm_base_url=_cfg("LLM_BASE_URL", "https://api.groq.com/openai/v1"),
-        llm_api_key=_cfg("GROQ_API_KEY", ""),
+        llm_api_key=_cfg("LLM_API_KEY", ""),
     )
 
     if not cfg.neo4j_password:
@@ -168,9 +168,16 @@ with tab_ingest:
         "builds the graph, and loads it into Neo4j."
     )
 
+    ingest_db = st.text_input(
+        "Target database",
+        value = cfg.neo4j_database if cfg else "neo4j",
+        placeholder = "neo4j",
+        help = "Neo4j database to write into. Leave as-is to use the default.",
+    ).strip() or (cfg.neo4j_database if cfg else "neo4j")
+
     if driver and cfg:
         try:
-            with driver.session(database=cfg.neo4j_database) as _s:
+            with driver.session(database=ingest_db) as _s:
                 _counts = _s.run(
                     "MATCH (e:Element) "
                     "RETURN e.category AS category, count(*) AS n "
@@ -218,27 +225,30 @@ with tab_ingest:
                     tmp.write(uploaded_file.getbuffer())
                     tmp_path = tmp.name
 
-                st.write("**Step 1 / 4** — Parsing IFC…")
+                st.write("**Step 1 / 5** — Parsing IFC…")
                 from ifc_graphrag.ingestion.parser import IFCParser
                 parser = IFCParser(tmp_path)
                 parsed_data = parser.parse_all()
                 el_count = len(parsed_data.get("elements", []))
                 st.write(f"  {el_count} elements, {len(parsed_data.get('storeys', []))} storeys.")
 
-                st.write("**Step 2 / 4** — Building graph (+ semantic enrichment)…")
+                st.write("**Step 2 / 5** — Building graph (+ semantic enrichment)…")
                 from ifc_graphrag.ingestion.builder import IFCGraphBuilder
                 graph_builder = IFCGraphBuilder(parsed_data)
                 graph_data = graph_builder.build()
                 st.write(f"  {len(graph_data['nodes'])} nodes, {len(graph_data['relationships'])} relationships.")
 
-                st.write("**Step 3 / 4** — Loading into Neo4j…")
+                st.write("**Step 3 / 5** — Ensuring database `{ingest_db}` exists…")
                 from ifc_graphrag.ingestion.loader import Neo4jLoader
                 loader = Neo4jLoader(
                     uri=cfg.neo4j_uri,
                     username=cfg.neo4j_user,
                     password=cfg.neo4j_password,
-                    database=cfg.neo4j_database,
+                    database=ingest_db,
                 )
+                loader.ensure_database()
+
+                st.write("**Step 3 / 5** — Loading into Neo4j…")
                 if clear_db:
                     loader.clear_database()
                 loader.create_constraints()
@@ -246,7 +256,7 @@ with tab_ingest:
                 loader.load_graph(graph_data)
                 loader.close()
 
-                st.write("**Step 4 / 4** — Clearing schema cache…")
+                st.write("**Step 5 / 5** — Clearing schema cache…")
                 cache = Path(".schema_cache.json")
                 if cache.exists():
                     cache.unlink()
@@ -255,7 +265,7 @@ with tab_ingest:
                 Path(tmp_path).unlink(missing_ok=True)
                 status.update(label="Ingestion complete!", state="complete")
                 st.success(
-                    f"Loaded **{el_count}** elements into Neo4j. "
+                    f"Loaded **{el_count}** elements into Neo4j database `{ingest_db}`. "
                     "Switch to the **Query** tab to explore."
                 )
 
@@ -274,17 +284,26 @@ with tab_query:
     if driver is None:
         st.warning("Neo4j is not connected (see sidebar).")
     else:
-        if _get("engine") is None:
+        query_db = st.text_input(
+            "Target database",
+            value=cfg.neo4j_database if cfg else "neo4j",
+            placeholder="neo4j",
+            help="Neo4j database to query. Change this to query a different project.",
+            key="query_db_input",
+        ).strip() or (cfg.neo4j_database if cfg else "neo4j")
+
+        # Recreate engine when the target database changes
+        if _get("engine") is None or _get("engine_db") != query_db:
             try:
                 from ifc_graphrag.query.engine import QueryEngine
                 engine = QueryEngine(
                     driver=driver,
-                    database=cfg.neo4j_database,
+                    database=query_db,
                     llm_model=cfg.llm_model,
                     llm_base_url=cfg.llm_base_url,
                     llm_api_key=cfg.llm_api_key,
                 )
-                _set("engine", engine)
+                _set("engine_db", query_db)
             except Exception as exc:
                 st.error(f"Failed to initialise query engine: {exc}")
                 engine = None

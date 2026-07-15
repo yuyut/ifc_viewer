@@ -30,11 +30,11 @@ class LLMQueryGenerator:
         driver: Optional[Driver] = None,
         database: str = "neo4j",
     ):
-        self.model = model or os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+        self.model = model or os.getenv("LLM_MODEL", "llama-3.1-8b-instant")
         self.base_url = base_url or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
-        self.api_key = api_key or os.getenv("GROQ_API_KEY")
+        self.api_key = api_key or os.getenv("LLM_API_KEY")
         if not self.api_key:
-            raise ValueError("GROQ_API_KEY environment variable is not set.")
+            raise ValueError("LLM_API_KEY environment variable is not set.")
         self.temperature = temperature
         self.driver = driver
         self.database = database
