@@ -170,13 +170,16 @@ class LLMQueryGenerator:
         question: str,
         schema_context,
         resolved_values: Optional[dict] = None,
-        max_retries: int = 1,
+        max_retries: int = 3,
+        feedback: Optional[str] = None,
     ) -> str:
         prompt = self._build_prompt(question, schema_context, resolved_values)
         messages = [
             {"role": "system", "content": self._system_prompt()},
             {"role": "user", "content": prompt},
         ]
+        if feedback:
+            messages.append({"role": "user", "content": feedback})
 
         last_error = None
         for _ in range(max_retries):
@@ -215,6 +218,8 @@ class LLMQueryGenerator:
         Forbidden: CREATE, MERGE, DELETE, DETACH DELETE, SET, REMOVE, DROP, LOAD CSV, CALL dbms, CALL apoc.
 
         Rules:
+        - The schema context starts with an "Element types present in this model" section.
+          Use ONLY those labels. Never use a label absent from that list.
         - Use only labels/relationships from the schema context. Do not invent them.
         - Property.value / Quantity.value hold the stored values. Use LIMIT 50 unless aggregating.
         - Use toLower(toString(...)) for text matching.
@@ -228,6 +233,16 @@ class LLMQueryGenerator:
         - For queries that return individual elements (not pure aggregations like COUNT(*)), always include
           the element's global_id in the RETURN clause (e.g. RETURN e.global_id, e.name, ...).
           This enables 3D highlighting. Skip global_id only when the query is purely about counts or statistics.
+        - In a RETURN with an aggregation (COUNT/SUM/AVG/MIN/MAX/COLLECT), ORDER BY may ONLY reference
+          variables that are also listed in that RETURN clause. Never order by an ungrouped property
+          (e.g. w.name) unless it is itself one of the RETURN columns.
+
+        Aggregation (no per-element ORDER BY target available):
+        Q: How many windows are there?
+        MATCH (w:Window) RETURN COUNT(w) AS window_count
+
+        Q: How many walls are on each storey?
+        MATCH (s:Storey)-[:CONTAINS]->(w:Wall) RETURN s.name, COUNT(w) AS wall_count ORDER BY s.name LIMIT 50
 
         sem_* (prefer when available):
         Q: Which walls are external?

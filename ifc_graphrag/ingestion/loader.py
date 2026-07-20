@@ -8,7 +8,9 @@ from neo4j import GraphDatabase
 from neo4j.exceptions import AuthError, ServiceUnavailable
 from tqdm import tqdm
 
-from ifc_graphrag.constants import GRAPH_LABELS, RELATIONSHIP_TYPES
+from ifc_graphrag.constants import GRAPH_LABELS, HOUSEKEEPING_LABELS, RELATIONSHIP_TYPES
+
+_ARCHIVE_LABEL = next(iter(HOUSEKEEPING_LABELS))
 
 _VALID_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -69,16 +71,30 @@ class Neo4jLoader:
             session.run("MATCH (n) DETACH DELETE n")
 
     def create_constraints(self):
+        # global_id alone is no longer unique on its own: the same IFC
+        # GlobalId legitimately recurs across model versions of the same
+        # element, so any pre-existing single-property constraint on it
+        # must be dropped before the composite (project/version-scoped)
+        # constraint can be created.
+        drop_queries = [
+            "DROP CONSTRAINT element_global_id_unique IF EXISTS",
+            "DROP CONSTRAINT storey_global_id_unique IF EXISTS",
+        ]
+
         queries = [
             "CREATE CONSTRAINT graphnode_id_unique IF NOT EXISTS FOR (n:GraphNode) REQUIRE n.id IS UNIQUE",
-            "CREATE CONSTRAINT element_global_id_unique IF NOT EXISTS FOR (e:Element) REQUIRE e.global_id IS UNIQUE",
-            "CREATE CONSTRAINT storey_global_id_unique IF NOT EXISTS FOR (s:Storey) REQUIRE s.global_id IS UNIQUE",
             "CREATE CONSTRAINT material_id_unique IF NOT EXISTS FOR (m:Material) REQUIRE m.id IS UNIQUE",
             "CREATE CONSTRAINT property_id_unique IF NOT EXISTS FOR (p:Property) REQUIRE p.id IS UNIQUE",
             "CREATE CONSTRAINT quantity_id_unique IF NOT EXISTS FOR (q:Quantity) REQUIRE q.id IS UNIQUE",
+            "CREATE CONSTRAINT element_version_identity_unique IF NOT EXISTS "
+            "FOR (e:Element) REQUIRE (e.project_id, e.model_version, e.global_id) IS UNIQUE",
+            "CREATE CONSTRAINT storey_version_identity_unique IF NOT EXISTS "
+            "FOR (s:Storey) REQUIRE (s.project_id, s.model_version, s.global_id) IS UNIQUE",
         ]
 
         with self.driver.session(database=self.database) as session:
+            for query in drop_queries:
+                session.run(query)
             for query in queries:
                 session.run(query)
 
@@ -91,13 +107,16 @@ class Neo4jLoader:
             "CREATE INDEX quantity_full_name_index IF NOT EXISTS FOR (q:Quantity) ON (q.full_name)",
             "CREATE INDEX quantity_name_index IF NOT EXISTS FOR (q:Quantity) ON (q.name)",
             "CREATE INDEX material_name_index IF NOT EXISTS FOR (m:Material) ON (m.name)",
+            "CREATE INDEX graphnode_project_id_index IF NOT EXISTS FOR (n:GraphNode) ON (n.project_id)",
+            "CREATE INDEX graphnode_model_version_index IF NOT EXISTS FOR (n:GraphNode) ON (n.model_version)",
+            "CREATE INDEX graphnode_is_current_index IF NOT EXISTS FOR (n:GraphNode) ON (n.is_current)",
         ]
 
         with self.driver.session(database=self.database) as session:
             for query in queries:
                 session.run(query)
 
-    def load_graph(self, graph_data: Dict[str, List[Dict[str, Any]]]):
+    def load_graph(self, graph_data: Dict[str, List[Dict[str, Any]]]) -> Dict[str, int]:
         nodes = graph_data.get("nodes", [])
         relationships = graph_data.get("relationships", [])
 
@@ -107,6 +126,51 @@ class Neo4jLoader:
 
             for rel in tqdm(relationships, desc="Loading relationships", unit="rel"):
                 session.execute_write(self._create_relationship, rel)
+
+        return {"nodes_loaded": len(nodes), "relationships_loaded": len(relationships)}
+
+    def archive_stale_versions(self, project_id: str, model_version: str) -> int:
+        """
+        Strips queryable labels (Element/Storey and their specific subtype)
+        from any existing nodes belonging to the same project but a
+        different model_version, replacing them with the housekeeping
+        :Archived label. This makes ordinary label-based MATCH queries
+        (:Wall, :Storey, ...) never see stale-version data, without needing
+        the query generator to know about versioning at all.
+
+        Nodes for the version just loaded, and nodes belonging to other
+        projects, are left untouched. Returns the number of nodes archived.
+        """
+        with self.driver.session(database=self.database) as session:
+            rows = session.run(
+                "MATCH (n:GraphNode {project_id: $project_id}) "
+                "WHERE n.model_version IS NOT NULL AND n.model_version <> $model_version "
+                "AND NOT n:" + _ARCHIVE_LABEL + " "
+                "RETURN n.id AS id, labels(n) AS labels",
+                project_id=project_id,
+                model_version=model_version,
+            ).data()
+
+            archived = 0
+            for row in rows:
+                labels_to_remove = [
+                    validate_cypher_name(label, GRAPH_LABELS, "label")
+                    for label in row["labels"]
+                    if label != "GraphNode" and label in GRAPH_LABELS
+                ]
+                if not labels_to_remove:
+                    continue
+
+                remove_expr = ":".join(labels_to_remove)
+                session.run(
+                    f"MATCH (n:GraphNode {{id: $id}}) "
+                    f"SET n:{_ARCHIVE_LABEL}, n.is_current = false "
+                    f"REMOVE n:{remove_expr}",
+                    id=row["id"],
+                )
+                archived += 1
+
+            return archived
 
     @staticmethod
     def _create_node(tx, node: Dict[str, Any]):

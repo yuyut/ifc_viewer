@@ -1,7 +1,9 @@
+from datetime import datetime, timezone
 from typing import Dict, List, Any, Optional, Set, Tuple
 import re
 
 from ifc_graphrag.ingestion.enricher import SemanticEnricher
+from ifc_graphrag.ingestion.report import IngestionReport
 from ifc_graphrag.constants import GRAPH_LABELS, RELATIONSHIP_TYPES
 
 
@@ -11,14 +13,41 @@ class IFCGraphBuilder:
     # Elements that are subsets of the broader graph labels
     _ELEMENT_EXTRA_LABELS = GRAPH_LABELS - {"GraphNode", "Material", "Property", "Quantity"}
 
-    def __init__(self, parsed_data: Dict[str, Any], enrich: bool = True):
+    def __init__(
+        self,
+        parsed_data: Dict[str, Any],
+        enrich: bool = True,
+        project_id: str = "DEFAULT",
+        model_version: str = "UNVERSIONED",
+        discipline: str = "",
+        source_file: str = "",
+        imported_at: Optional[str] = None,
+    ):
         self.parsed_data = parsed_data
         self.nodes: Dict[str, Dict[str, Any]] = {}
         self.relationships: List[Dict[str, Any]] = []
         self.relationship_keys: Set[Tuple[str, str, str]] = set()
         self._enricher = SemanticEnricher() if enrich else None
 
-    def build(self) -> Dict[str, List[Dict[str, Any]]]:
+        self.project_id = project_id
+        self.model_version = model_version
+        self.discipline = discipline
+        self.source_file = source_file
+        self.imported_at = imported_at or datetime.now(timezone.utc).isoformat()
+
+        # global_id -> composite (project/version-scoped) node id, populated
+        # while building Storey/Element nodes so relationships and
+        # property/quantity nodes can be scoped to the same version.
+        self._composite_ids: Dict[str, str] = {}
+
+        self.report = IngestionReport(
+            source_file=source_file,
+            project_id=project_id,
+            model_version=model_version,
+            discipline=discipline,
+        )
+
+    def build(self) -> Dict[str, Any]:
         self._build_storeys()
         self._build_elements()
         self._build_material_relationships()
@@ -26,9 +55,30 @@ class IFCGraphBuilder:
         self._build_quantity_nodes()
         self._build_ifc_relationships()
 
+        self.report.objects_imported = sum(
+            1 for n in self.nodes.values()
+            if n["label"] in self._ELEMENT_EXTRA_LABELS and n["label"] != "Storey"
+        )
+
         return {
             "nodes": list(self.nodes.values()),
             "relationships": self.relationships,
+            "report": self.report,
+        }
+
+    def _composite_id(self, global_id: Optional[str]) -> Optional[str]:
+        if not global_id:
+            return None
+        return f"{self.project_id}::{self.model_version}::{global_id}"
+
+    def _provenance_props(self) -> Dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "model_version": self.model_version,
+            "discipline": self.discipline,
+            "source_file": self.source_file,
+            "imported_at": self.imported_at,
+            "is_current": True,
         }
 
     def _add_node(
@@ -106,27 +156,46 @@ class IFCGraphBuilder:
     def _build_storeys(self):
         for storey in self.parsed_data.get("storeys", []):
             global_id = storey.get("global_id")
+            node_id = self._composite_id(global_id)
+            if not node_id:
+                continue
+            self._composite_ids[global_id] = node_id
 
-            self._add_node(
-                label="Storey",
-                node_id=global_id,
-                properties={
-                    "id": global_id,
-                    "global_id": global_id,
-                    "name": storey.get("name"),
-                    "elevation": storey.get("elevation"),
-                    "ifc_type": storey.get("ifc_type", "IfcBuildingStorey"),
-                },
-            )
+            properties = {
+                "id": node_id,
+                "global_id": global_id,
+                "name": storey.get("name"),
+                "elevation": storey.get("elevation"),
+                "ifc_type": storey.get("ifc_type", "IfcBuildingStorey"),
+            }
+            properties.update(self._provenance_props())
+
+            self._add_node(label="Storey", node_id=node_id, properties=properties)
 
     def _build_elements(self):
+        no_name = 0
+        no_storey = 0
+
         for element in self.parsed_data.get("elements", []):
+            self.report.objects_parsed += 1
+
             global_id = element.get("global_id")
+            node_id = self._composite_id(global_id)
+            if not node_id:
+                self.report.objects_skipped += 1
+                continue
+            self._composite_ids[global_id] = node_id
+
             category = element.get("category") or "Element"
             label = self._clean_label(category)
 
+            if not element.get("name"):
+                no_name += 1
+            if not element.get("storey_global_id"):
+                no_storey += 1
+
             properties = {
-                "id": global_id,
+                "id": node_id,
                 "global_id": global_id,
                 "ifc_type": element.get("ifc_type"),
                 "category": label,
@@ -135,6 +204,7 @@ class IFCGraphBuilder:
                 "storey_name": element.get("storey_name"),
                 "storey_global_id": element.get("storey_global_id"),
             }
+            properties.update(self._provenance_props())
 
             if element.get("storey"):
                 properties["storey_name"] = element.get("storey")
@@ -145,14 +215,21 @@ class IFCGraphBuilder:
 
             self._add_node(
                 label=label,
-                node_id=global_id,
+                node_id=node_id,
                 properties=properties,
                 extra_labels=["Element"] if label != "Element" else [],
             )
 
+        if no_name:
+            self.report.warnings.append(f"{no_name} elements have no Name.")
+        if no_storey:
+            self.report.warnings.append(f"{no_storey} elements have no storey assignment.")
+
     def _build_material_relationships(self):
         for element in self.parsed_data.get("elements", []):
-            element_id = element.get("global_id")
+            element_id = self._composite_ids.get(element.get("global_id"))
+            if not element_id:
+                continue
 
             for material in element.get("materials", []):
                 if isinstance(material, str):
@@ -193,7 +270,9 @@ class IFCGraphBuilder:
 
     def _build_property_nodes(self):
         for element in self.parsed_data.get("elements", []):
-            source_id = element.get("global_id")
+            source_id = self._composite_ids.get(element.get("global_id"))
+            if not source_id:
+                continue
             properties = element.get("properties", [])
 
             if isinstance(properties, dict):
@@ -226,7 +305,9 @@ class IFCGraphBuilder:
 
     def _build_quantity_nodes(self):
         for element in self.parsed_data.get("elements", []):
-            source_id = element.get("global_id")
+            source_id = self._composite_ids.get(element.get("global_id"))
+            if not source_id:
+                continue
             quantities = element.get("quantities", [])
 
             if isinstance(quantities, dict):
@@ -263,17 +344,36 @@ class IFCGraphBuilder:
                 self._add_relationship(start_id=source_id, rel_type="HAS_QUANTITY", end_id=quantity_id)
 
     def _build_ifc_relationships(self):
+        dropped = 0
+
         for rel in self.parsed_data.get("relationships", []):
+            self.report.relationships_parsed += 1
+
+            start_id = self._composite_ids.get(rel.get("start_id"))
+            end_id = self._composite_ids.get(rel.get("end_id"))
+            if not start_id or not end_id:
+                dropped += 1
+                continue
+
             properties = dict(rel.get("properties") or {})
 
             if rel.get("source_ifc_relation"):
                 properties["source_ifc_relation"] = rel.get("source_ifc_relation")
 
+            before = len(self.relationships)
             self._add_relationship(
-                start_id=rel.get("start_id"),
+                start_id=start_id,
                 rel_type=rel.get("type"),
-                end_id=rel.get("end_id"),
+                end_id=end_id,
                 properties=properties,
+            )
+            if len(self.relationships) > before:
+                self.report.relationships_imported += 1
+
+        if dropped:
+            self.report.relationships_skipped += dropped
+            self.report.warnings.append(
+                f"{dropped} relationships dropped — an endpoint was not imported as a node."
             )
 
     def _material_id(self, material_name: Optional[str]) -> Optional[str]:

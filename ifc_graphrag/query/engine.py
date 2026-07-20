@@ -9,11 +9,22 @@ from typing import Optional
 import neo4j
 from neo4j import Driver
 
-from ifc_graphrag.query.classifier import IntentClassifier, IntentResult, QueryIntent
+from ifc_graphrag.constants import RELATIONSHIP_TYPES
+from ifc_graphrag.query.answer_generator import AnswerGenerator, GroundedAnswer
 from ifc_graphrag.query.generator import LLMQueryGenerator
 from ifc_graphrag.query.validator import QueryValidator, ValidationResult
 from ifc_graphrag.query.schema_dictionary import SchemaDictionary
 from ifc_graphrag.query.schema_retriever import SchemaRetriever
+from ifc_graphrag.query.tool_router import ToolCall, ToolRouter
+from ifc_graphrag.query.tools import (
+    ElementFilters,
+    ElementRecord,
+    count_elements,
+    find_elements,
+    get_element,
+    get_model_summary,
+    get_relationship_paths,
+)
 
 
 _NODE_LABEL_RE = re.compile(
@@ -27,17 +38,29 @@ _AUXILIARY_LABELS = {"Property", "Quantity", "Material", "Opening", "Element"}
 @dataclass
 class QueryResult:
     question: str
-    intent: IntentResult
+    tool_used: str
+    tool_arguments: dict
     cypher: str
     records: list[dict]
     validation: ValidationResult
     needs_vector_search: bool = False
     error: Optional[str] = None
     message: Optional[str] = None
+    answer: Optional[GroundedAnswer] = None
 
 
 class QueryEngine:
-    """Natural language → Cypher → Neo4j results."""
+    """
+    Natural language → tool call → Neo4j results.
+
+    An LLM function-calling step (ToolRouter) picks which tool answers a
+    question — find_elements/count_elements, get_model_summary, get_element,
+    get_relationship_paths, or a generate_cypher fallback for anything those
+    can't express (grouped aggregation, quantity sums, or truly custom
+    questions). AnswerGenerator then synthesizes a grounded NL answer from
+    whatever came back. This replaces the previous keyword-based
+    IntentClassifier + regex extraction routing.
+    """
 
     def __init__(
         self,
@@ -49,13 +72,15 @@ class QueryEngine:
     ):
         self.driver = driver
         self.database = database
+        self._max_validation_retries = 3
 
         self._schema_dict = SchemaDictionary()
         self._retriever = SchemaRetriever(driver, database=database)
-        self._classifier = IntentClassifier(
-            model=llm_model,
-            base_url=llm_base_url,
-            api_key=llm_api_key,
+        self._router = ToolRouter(
+            self._retriever, model=llm_model, base_url=llm_base_url, api_key=llm_api_key
+        )
+        self._answer_generator = AnswerGenerator(
+            model=llm_model, base_url=llm_base_url, api_key=llm_api_key
         )
         self._generator = LLMQueryGenerator(
             model=llm_model,
@@ -81,46 +106,240 @@ class QueryEngine:
         yield
         print(f"{time.perf_counter() - t0:.2f}s")
 
+    def _sync_validator(self) -> None:
+        """Keep validator label/relationship sets in sync with the live schema snapshot."""
+        self._validator.allowed_labels = (
+            self._retriever.get_allowed_labels() | self._schema_dict.get_all_allowed_labels()
+        )
+        self._validator.allowed_relationships = (
+            self._retriever.get_allowed_relationships() | self._schema_dict.get_all_allowed_relationships()
+        )
+        self._validator.allowed_property_names = self._retriever.get_known_property_names()
+        self._validator.allowed_quantity_names = self._retriever.get_known_quantity_names()
+
     def run(self, question: str) -> QueryResult:
         print(f"\nQ: {question}")
         t_start = time.perf_counter()
+        self._sync_validator()
 
-        with self._step("intent"):
-            intent = self._classifier.classify(question)
-        print(f"     → {intent.intent.value} (conf={intent.confidence})")
+        with self._step("route"):
+            tool_call = self._router.select_tool(question)
+        print(f"  >>> TOOL: {tool_call.tool_name}  args={tool_call.arguments}")
 
-        needs_vector = IntentClassifier.needs_vector_search(intent.intent)
+        result = self._dispatch(question, tool_call)
 
-        # TODO: implement embedding_index.py for fuzzy/similarity queries
-        # For now, fall back to sem_* fields when they exist; block otherwise.
-        if intent.intent == QueryIntent.FUZZY_SEMANTIC_QUERY:
-            if not self._retriever.has_semantic_fields:
-                return QueryResult(
-                    question=question,
-                    intent=intent,
-                    cypher="",
-                    records=[],
-                    validation=ValidationResult(
-                        is_valid=False,
-                        errors=[],
-                        warnings=["This question needs semantic/vector search, which is not implemented yet."],
-                        cypher="",
-                    ),
-                    needs_vector_search=True,
-                    error="This question requires semantic/vector search before Cypher generation.",
-                )
-            needs_vector = True
+        with self._step("answer"):
+            result.answer = self._answer_generator.generate_answer(question, result)
 
+        print(
+            f"  [total] {time.perf_counter() - t_start:.2f}s  →  "
+            f"{len(result.records)} rows  [{result.tool_used}]"
+        )
+        return result
+
+    # ── Routing ──────────────────────────────────────────────────────────────
+
+    def _dispatch(self, question: str, tool_call: ToolCall) -> QueryResult:
+        handlers = {
+            "find_elements": self._run_find_elements_tool,
+            "get_model_summary": self._run_get_model_summary_tool,
+            "get_element": self._run_get_element_tool,
+            "get_relationship_paths": self._run_get_relationship_paths_tool,
+            "unsupported_semantic_query": self._run_unsupported_semantic_query,
+        }
+        handler = handlers.get(tool_call.tool_name)
+
+        result: Optional[QueryResult] = None
+        if handler is not None:
+            try:
+                result = handler(question, tool_call.arguments)
+            except Exception as exc:
+                print(f"  >>> {tool_call.tool_name} raised {exc!r} — falling back to LLM Cypher")
+                result = None
+
+        if result is None:
+            return self._run_llm_cypher(question)
+
+        result.tool_arguments = tool_call.arguments
+        return result
+
+    def _current_project_ids(self) -> list[str]:
+        with self.driver.session(
+            database=self.database,
+            notifications_min_severity=neo4j.NotificationMinimumSeverity.OFF,
+        ) as session:
+            rows = session.run(
+                "MATCH (n:GraphNode) WHERE n.is_current = true AND n.project_id IS NOT NULL "
+                "RETURN DISTINCT n.project_id AS project_id"
+            ).data()
+        return [r["project_id"] for r in rows]
+
+    def _resolve_single_target(
+        self, question: str, project_id: str, name_contains: str, tool_used: str
+    ) -> tuple[Optional[ElementRecord], Optional[QueryResult]]:
+        """
+        Resolves a free-text element reference to exactly one element.
+        Returns (element, None) on success, or (None, degraded_result) when
+        the answer should be a "not found"/"ambiguous" QueryResult instead —
+        more useful to the caller than silently guessing or crashing.
+        """
+        candidates = find_elements(
+            self.driver, self.database, project_id,
+            filters=ElementFilters(name_contains=[name_contains], limit=3),
+        )
+
+        if candidates.count == 0:
+            return None, QueryResult(
+                question=question, tool_used=tool_used, tool_arguments={},
+                cypher=candidates.cypher, records=[],
+                validation=ValidationResult(is_valid=True, cypher=candidates.cypher),
+                message=f"No element found matching {name_contains!r}.",
+            )
+
+        if candidates.count > 1:
+            return None, QueryResult(
+                question=question, tool_used="find_elements", tool_arguments={},
+                cypher=candidates.cypher,
+                records=[e.to_dict() for e in candidates.elements],
+                validation=ValidationResult(is_valid=True, cypher=candidates.cypher),
+                message=f"Multiple elements match {name_contains!r} — which one did you mean?",
+            )
+
+        return candidates.elements[0], None
+
+    # ── Tool handlers (each returns None to signal "fall back to LLM Cypher") ──
+
+    def _run_find_elements_tool(self, question: str, args: dict) -> Optional[QueryResult]:
+        project_ids = self._current_project_ids()
+        if len(project_ids) != 1:
+            return None
+        project_id = project_ids[0]
+
+        material = args.get("material")
+        name_contains = args.get("name_contains")
+
+        filters = ElementFilters(
+            element_type=args.get("element_type"),
+            storey_name=args.get("storey_name"),
+            is_external=args.get("is_external"),
+            load_bearing=args.get("load_bearing"),
+            material_values=[material] if material else None,
+            name_contains=[name_contains] if name_contains else None,
+        )
+
+        if args.get("count_only"):
+            total, cypher = count_elements(self.driver, self.database, project_id, filters=filters)
+            return QueryResult(
+                question=question, tool_used="count_elements", tool_arguments={},
+                cypher=cypher, records=[{"element_count": total}],
+                validation=ValidationResult(is_valid=True, cypher=cypher),
+            )
+
+        result = find_elements(self.driver, self.database, project_id, filters=filters)
+        records = [e.to_dict() for e in result.elements]
+        message = f"No elements matched filters: {result.filters_applied}" if not records else None
+        return QueryResult(
+            question=question, tool_used="find_elements", tool_arguments={},
+            cypher=result.cypher, records=records,
+            validation=ValidationResult(is_valid=True, cypher=result.cypher),
+            message=message,
+        )
+
+    def _run_get_model_summary_tool(self, question: str, args: dict) -> Optional[QueryResult]:
+        project_ids = self._current_project_ids()
+        if len(project_ids) != 1:
+            return None
+
+        summary = get_model_summary(self.driver, self.database, project_ids[0])
+        return QueryResult(
+            question=question, tool_used="get_model_summary", tool_arguments={},
+            cypher="", records=[summary.to_dict()],
+            validation=ValidationResult(is_valid=True, cypher=""),
+        )
+
+    def _run_get_element_tool(self, question: str, args: dict) -> Optional[QueryResult]:
+        name_contains = args.get("name_contains")
+        if not name_contains:
+            return None
+
+        project_ids = self._current_project_ids()
+        if len(project_ids) != 1:
+            return None
+        project_id = project_ids[0]
+
+        target, degraded = self._resolve_single_target(question, project_id, name_contains, "get_element")
+        if degraded is not None:
+            return degraded
+
+        detail = get_element(self.driver, self.database, project_id, target.global_id)
+        if detail is None:
+            return None
+
+        return QueryResult(
+            question=question, tool_used="get_element", tool_arguments={},
+            cypher=f"[get_element] global_id={target.global_id!r}",
+            records=[detail.to_dict()],
+            validation=ValidationResult(is_valid=True, cypher=""),
+        )
+
+    def _run_get_relationship_paths_tool(self, question: str, args: dict) -> Optional[QueryResult]:
+        name_contains = args.get("name_contains")
+        if not name_contains:
+            return None
+
+        project_ids = self._current_project_ids()
+        if len(project_ids) != 1:
+            return None
+        project_id = project_ids[0]
+
+        target, degraded = self._resolve_single_target(
+            question, project_id, name_contains, "get_relationship_paths"
+        )
+        if degraded is not None:
+            return degraded
+
+        requested_types = [
+            rt for rt in (args.get("relationship_types") or []) if rt in RELATIONSHIP_TYPES
+        ]
+        rel_result = get_relationship_paths(
+            self.driver, self.database, project_id, target.global_id,
+            relationship_types=requested_types or None,
+        )
+
+        return QueryResult(
+            question=question, tool_used="get_relationship_paths", tool_arguments={},
+            cypher=f"[get_relationship_paths] global_id={target.global_id!r}",
+            records=[r.to_dict() for r in rel_result.related],
+            validation=ValidationResult(is_valid=True, cypher=""),
+            message="No relationships found." if not rel_result.related else None,
+        )
+
+    def _run_unsupported_semantic_query(self, question: str, args: dict) -> QueryResult:
+        reason = args.get("reason") or (
+            "This question requires subjective/semantic judgment not backed by "
+            "any structured field in this graph."
+        )
+        return QueryResult(
+            question=question, tool_used="blocked", tool_arguments={},
+            cypher="", records=[],
+            validation=ValidationResult(is_valid=False, errors=[], warnings=[reason], cypher=""),
+            needs_vector_search=True,
+            error=reason,
+        )
+
+    # ── LLM-Cypher fallback (unchanged pipeline, minus intent-driven branching) ──
+
+    def _run_llm_cypher(self, question: str) -> QueryResult:
         with self._step("schema"):
-            relevant_labels = set(self._schema_dict.find_element_labels(question)) or None
-            semantic_context = self._schema_dict.get_relevant_context(question)
+            analysis = self._schema_dict.analyse_question(question)
+            relevant_labels = set(analysis.labels) or None
             schema_context = self._retriever.get_context(
-                question, intent=intent.intent, relevant_labels=relevant_labels
+                question, intent=None, relevant_labels=relevant_labels
             )["schema"]
-            combined_context = self._build_context(intent, schema_context, semantic_context)
+            combined_context = self._build_context(schema_context, analysis.relevant_context)
 
         with self._step("resolve"):
-            resolved = self._resolve_for_query(question, intent)
+            resolved = self._resolve_for_query(question)
         if resolved:
             print(f"     → {list(resolved.keys())}")
 
@@ -134,85 +353,77 @@ class QueryEngine:
             except ValueError as exc:
                 print("FAILED")
                 return QueryResult(
-                    question=question,
-                    intent=intent,
-                    cypher="",
-                    records=[],
+                    question=question, tool_used="llm_cypher", tool_arguments={},
+                    cypher="", records=[],
                     validation=ValidationResult(is_valid=False, errors=[str(exc)], warnings=[], cypher=""),
-                    needs_vector_search=needs_vector,
                     error=str(exc),
                 )
 
         with self._step("validate"):
             validation = self._validator.validate(cypher, run_explain=True)
+            attempt = 1
+            while not validation.is_valid and attempt < self._max_validation_retries:
+                feedback = (
+                    f"The previous query failed validation:\n{cypher}\n\n"
+                    "Errors:\n" + "\n".join(f"- {e}" for e in validation.errors) +
+                    "\n\nFix these issues and return one corrected, valid read-only Cypher query."
+                )
+                try:
+                    cypher = self._generator.generate_cypher(
+                        question=question,
+                        schema_context=combined_context,
+                        resolved_values=resolved,
+                        feedback=feedback,
+                    )
+                except ValueError:
+                    break
+                validation = self._validator.validate(cypher, run_explain=True)
+                attempt += 1
         if not validation.is_valid:
             return QueryResult(
-                question=question,
-                intent=intent,
-                cypher=cypher,
-                records=[],
-                validation=validation,
-                needs_vector_search=needs_vector,
-                error="; ".join(validation.errors),
+                question=question, tool_used="llm_cypher", tool_arguments={},
+                cypher=cypher, records=[],
+                validation=validation, error="; ".join(validation.errors),
             )
 
         try:
             records = self._execute(cypher)
         except Exception as exc:
             return QueryResult(
-                question=question,
-                intent=intent,
-                cypher=cypher,
-                records=[],
-                validation=validation,
-                needs_vector_search=needs_vector,
-                error=str(exc),
+                question=question, tool_used="llm_cypher", tool_arguments={},
+                cypher=cypher, records=[],
+                validation=validation, error=str(exc),
             )
 
         message = self._explain_empty_result(cypher) if not records else None
 
-        print(f"  [total] {time.perf_counter() - t_start:.2f}s  →  {len(records)} rows")
-
         return QueryResult(
-            question=question,
-            intent=intent,
-            cypher=cypher,
-            records=records,
-            validation=validation,
-            needs_vector_search=needs_vector,
-            message=message,
+            question=question, tool_used="llm_cypher", tool_arguments={},
+            cypher=cypher, records=records,
+            validation=validation, message=message,
         )
 
-    def _resolve_for_query(self, question: str, intent: IntentResult) -> dict:
-        """Map question terms to actual DB values (sem_material, Material.name, etc.)."""
+    def _resolve_for_query(self, question: str) -> dict:
+        """Map question terms to actual DB values (sem_material, Material.name, etc.) for the LLM-Cypher fallback."""
         candidates = {}
 
-        if intent.intent in (QueryIntent.MATERIAL_QUERY, QueryIntent.HYBRID_QUERY):
-            if self._retriever.material_names:
-                candidates["Material.name"] = self._retriever.material_names
-            # sem_material is a normalized vocabulary so the resolver can expand
-            # "concrete" → ["concrete", "reinforced_concrete", ...]
-            sem_material = self._retriever.sem_field_values.get("sem_material")
-            if sem_material:
-                candidates["Element.sem_material"] = sem_material
+        if self._retriever.material_names:
+            candidates["Material.name"] = self._retriever.material_names
+        # sem_material is a normalized vocabulary so the resolver can expand
+        # "concrete" → ["concrete", "reinforced_concrete", ...]
+        sem_material = self._retriever.sem_field_values.get("sem_material")
+        if sem_material:
+            candidates["Element.sem_material"] = sem_material
 
-        if intent.intent in (QueryIntent.PROPERTY_FILTER, QueryIntent.HYBRID_QUERY):
-            if self._retriever.property_names:
-                candidates["Property.name"] = self._retriever.property_names
+        if self._retriever.property_names:
+            candidates["Property.name"] = self._retriever.property_names
 
         sem_shape = self._retriever.sem_field_values.get("sem_shape")
-        if sem_shape and intent.intent not in (QueryIntent.COUNT, QueryIntent.LIST):
+        if sem_shape:
             candidates["Element.sem_shape"] = sem_shape
 
-        # Limit name samples to categories the question actually mentions to avoid
-        # beam/column keywords bleeding into a wall query.
         sample_names = None
-        structured_intents = (
-            QueryIntent.MATERIAL_QUERY,
-            QueryIntent.PROPERTY_FILTER,
-            QueryIntent.HYBRID_QUERY,
-        )
-        if intent.intent in structured_intents and self._retriever.element_name_samples:
+        if self._retriever.element_name_samples:
             relevant_labels = set(self._schema_dict.find_element_labels(question))
             sample_names = [
                 name
@@ -227,14 +438,11 @@ class QueryEngine:
         return self._generator.resolve_db_values(question, candidates, sample_names=sample_names)
 
     @staticmethod
-    def _build_context(intent: IntentResult, schema_context: str, semantic_context: str) -> str:
-        reasons = "; ".join(intent.reasons)
+    def _build_context(schema_context: str, semantic_context: str) -> str:
         return (
             f"Database schema:\n{schema_context}\n\n"
             f"Semantic IFC dictionary:\n{semantic_context}\n\n"
-            f"Detected intent: {intent.intent.value}\n"
-            f"Confidence: {intent.confidence}\n"
-            f"Reasons: {reasons}"
+            "No structured tool matched this question directly — generate Cypher directly."
         )
 
     def _execute(self, cypher: str, parameters: Optional[dict] = None) -> list[dict]:
@@ -288,7 +496,6 @@ class QueryEngine:
 
 
 if __name__ == "__main__":
-    import os
     from neo4j import GraphDatabase
     from ifc_graphrag.config import Config
 
@@ -303,19 +510,12 @@ if __name__ == "__main__":
     )
 
     questions = [
-    # "How many walls are on each storey?",
-    # "Which walls are external?",
-    # "Which walls use concrete?",
-    "哪些牆使用混凝土",
-    # "What are the beam sizes?",
-    # "Which walls are 15 cm thick?",
-    # "哪些外牆是RC?",
-    # "哪些梁是75x90?",
+        "哪些牆使用混凝土",
     ]
 
     for q in questions:
         result = engine.run(q)
-        print(f"  Intent:  {result.intent.intent.value} (conf={result.intent.confidence})")
+        print(f"  Tool:    {result.tool_used}  args={result.tool_arguments}")
         print(f"  Cypher:  {result.cypher}")
         if result.error:
             print(f"  Error:   {result.error}")
@@ -323,5 +523,7 @@ if __name__ == "__main__":
             print(f"  Records: {len(result.records)} rows")
             for row in result.records[:3]:
                 print(f"    {row}")
+        if result.answer:
+            print(f"  Answer:  {result.answer.answer}")
 
     driver.close()

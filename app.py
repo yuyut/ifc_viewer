@@ -195,11 +195,40 @@ with tab_ingest:
     )
 
     uploaded_file = st.file_uploader("Choose an IFC file", type=["ifc"])
-    clear_db = st.checkbox("Clear existing data before loading", value=True)
+
+    from ifc_graphrag.ingestion.provenance import parse_filename
+
+    project_id = model_version = discipline = ""
+    if uploaded_file is not None:
+        guess = parse_filename(uploaded_file.name)
+        if not guess.matched:
+            st.caption(
+                f"Filename doesn't match the PROJECT_VERSION_DISCIPLINE.ifc convention — "
+                f"fill these in manually."
+            )
+        col_p, col_v, col_d = st.columns(3)
+        with col_p:
+            project_id = st.text_input("Project ID", value=guess.project_id)
+        with col_v:
+            model_version = st.text_input("Model version", value=guess.model_version)
+        with col_d:
+            discipline = st.text_input("Discipline", value=guess.discipline)
+
+    clear_db = st.checkbox(
+        "Clear ALL data (all projects) before loading",
+        value=False,
+        help=(
+            "Leave unchecked to keep other projects/versions. A new model version "
+            "for the same Project ID automatically archives the previous version "
+            "instead of overwriting it."
+        ),
+    )
+
+    missing_provenance = uploaded_file is not None and (not project_id or not model_version)
 
     ingest_btn = st.button(
         "Ingest",
-        disabled=(uploaded_file is None or driver is None),
+        disabled=(uploaded_file is None or driver is None or missing_provenance),
         use_container_width=True,
         type="primary",
     )
@@ -210,6 +239,8 @@ with tab_ingest:
         st.error(_get("connection_error"))
     elif uploaded_file is None:
         st.info("Upload an IFC file to enable ingestion.")
+    elif missing_provenance:
+        st.warning("Project ID and Model version are required before ingesting.")
 
     if ingest_btn and uploaded_file and driver and cfg:
         with st.status("Running ingestion pipeline…", expanded=True) as status:
@@ -227,7 +258,13 @@ with tab_ingest:
 
                 st.write("**Step 2 / 4** — Building graph (+ semantic enrichment)…")
                 from ifc_graphrag.ingestion.builder import IFCGraphBuilder
-                graph_builder = IFCGraphBuilder(parsed_data)
+                graph_builder = IFCGraphBuilder(
+                    parsed_data,
+                    project_id=project_id,
+                    model_version=model_version,
+                    discipline=discipline,
+                    source_file=uploaded_file.name,
+                )
                 graph_data = graph_builder.build()
                 st.write(f"  {len(graph_data['nodes'])} nodes, {len(graph_data['relationships'])} relationships.")
 
@@ -244,6 +281,11 @@ with tab_ingest:
                 loader.create_constraints()
                 loader.create_indexes()
                 loader.load_graph(graph_data)
+
+                archived_count = 0
+                if not clear_db:
+                    archived_count = loader.archive_stale_versions(project_id, model_version)
+
                 loader.close()
 
                 st.write("**Step 4 / 4** — Clearing schema cache…")
@@ -255,9 +297,15 @@ with tab_ingest:
                 Path(tmp_path).unlink(missing_ok=True)
                 status.update(label="Ingestion complete!", state="complete")
                 st.success(
-                    f"Loaded **{el_count}** elements into Neo4j. "
-                    "Switch to the **Query** tab to explore."
+                    f"Loaded **{el_count}** elements into Neo4j as **{project_id}/{model_version}**. "
+                    + (f"Archived {archived_count} node(s) from the previous version. " if archived_count else "")
+                    + "Switch to the **Query** tab to explore."
                 )
+
+                report = graph_data.get("report")
+                if report is not None:
+                    with st.expander("Ingestion report", expanded=False):
+                        st.json(report.to_dict())
 
             except Exception as exc:
                 status.update(label="Ingestion failed", state="error")
@@ -313,13 +361,29 @@ with tab_query:
             if result:
                 col1, col2 = st.columns([3, 1])
                 with col1:
-                    st.caption(
-                        f"Intent: **{result.intent.intent.value}** "
-                        f"(confidence {result.intent.confidence})"
-                    )
+                    args_str = f"  args={result.tool_arguments}" if result.tool_arguments else ""
+                    st.caption(f"Tool: **{result.tool_used}**{args_str}")
                 with col2:
                     if result.needs_vector_search:
                         st.warning("Needs vector search")
+
+                if result.answer:
+                    confidence_emoji = {"high": "🟢", "medium": "🟡", "low": "🔴"}.get(
+                        result.answer.confidence, ""
+                    )
+                    st.markdown(f"### {result.answer.answer}")
+                    st.caption(f"Confidence: {confidence_emoji} {result.answer.confidence}")
+
+                    if result.answer.sources:
+                        source_bits = [
+                            f"{s.file} ({s.revision})" if s.revision else s.file
+                            for s in result.answer.sources
+                        ]
+                        st.caption("Sources: " + ", ".join(source_bits))
+
+                    if result.answer.missing_information:
+                        for info in result.answer.missing_information:
+                            st.caption(f"⚠️ {info}")
 
                 if result.cypher:
                     with st.expander("Generated Cypher", expanded=False):
@@ -345,7 +409,7 @@ with tab_query:
                 history = _get("history", [])
                 history.insert(0, {
                     "question": question,
-                    "intent": result.intent.intent.value,
+                    "tool": result.tool_used,
                     "rows": len(result.records),
                     "error": result.error or "",
                 })
