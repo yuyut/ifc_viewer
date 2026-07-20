@@ -24,7 +24,7 @@ class Config:
             neo4j_user=os.getenv("NEO4J_USER", "neo4j"),
             neo4j_password=os.getenv("NEO4J_PASSWORD", ""),
             neo4j_database=os.getenv("NEO4J_DATABASE", "neo4j"),
-            llm_model=os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),
+            llm_model=os.getenv("LLM_MODEL", "llama-3.1-8b-instant"),
             llm_base_url=os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1"),
-            llm_api_key=os.getenv("GROQ_API_KEY", ""),
+            llm_api_key=os.getenv("LLM_API_KEY", ""),
         )
