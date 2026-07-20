@@ -66,9 +66,41 @@ class Neo4jLoader:
     def verify_connection(self):
         self.driver.verify_connectivity()
 
-    def clear_database(self):
-        with self.driver.session(database=self.database) as session:
-            session.run("MATCH (n) DETACH DELETE n")
+    def ensure_database(self):
+        """Create the target database if it does not already exist."""
+        import time
+
+        with self.driver.session(database="system") as session:
+            session.run(
+                f"CREATE DATABASE `{self.database}` IF NOT EXISTS"
+            )
+
+        # Database creation is async — wait until it's reachable.
+        for _ in range(30):
+            try:
+                with self.driver.session(database=self.database) as session:
+                    session.run("RETURN 1")
+                return
+            except Exception:
+                time.sleep(1)
+
+        raise RuntimeError(
+            f"Database '{self.database}' was created but did not become "
+            "available within 30 seconds."
+        )
+    
+    def clear_database(self, batch_size: int = 10_000):
+        """Delete all nodes and relationships in batches to avoid out-of-memory."""
+        while True:
+            with self.driver.session(database=self.database) as session:
+                result = session.run(
+                    "MATCH (n) WITH n LIMIT $limit DETACH DELETE n "
+                    "RETURN count(*) AS deleted",
+                    limit=batch_size,
+                )
+                deleted = result.single()["deleted"]
+                if deleted == 0:
+                    break
 
     def create_constraints(self):
         # global_id alone is no longer unique on its own: the same IFC
