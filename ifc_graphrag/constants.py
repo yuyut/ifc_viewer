@@ -11,6 +11,11 @@ GRAPH_LABELS: frozenset[str] = ELEMENT_LABELS | frozenset({
     "GraphNode", "Element", "Storey", "Material", "Property", "Quantity",
 })
 
+# Internal bookkeeping label used to mark superseded model-version nodes.
+# Deliberately kept out of GRAPH_LABELS so it is never offered to or accepted
+# from the LLM query generator/validator — only Neo4jLoader writes it.
+HOUSEKEEPING_LABELS: frozenset[str] = frozenset({"Archived"})
+
 RELATIONSHIP_TYPES: frozenset[str] = frozenset({
     "CONTAINS",
     "BOUNDED_BY",

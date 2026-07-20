@@ -219,6 +219,20 @@ KNOWN_QUANTITY_NAMES: set[str] = {
     "Area", "Volume", "Perimeter", "GrossPerimeter",
 }
 
+# Pre-computed lookups — built once at import time, not per call.
+_PROPERTY_TERM_MAP: dict[str, dict] = {
+    term: mapping for mapping in PROPERTY_MAPPINGS for term in mapping["terms"]
+}
+_QUANTITY_TERM_MAP: dict[str, dict] = {
+    term: mapping for mapping in QUANTITY_MAPPINGS for term in mapping["terms"]
+}
+_PROPERTY_MAPPINGS_SORTED = sorted(
+    PROPERTY_MAPPINGS, key=lambda m: max(len(t) for t in m["terms"]), reverse=True
+)
+_QUANTITY_MAPPINGS_SORTED = sorted(
+    QUANTITY_MAPPINGS, key=lambda m: max(len(t) for t in m["terms"]), reverse=True
+)
+
 
 @dataclass(frozen=True)
 class MatchSpan:
@@ -227,6 +241,13 @@ class MatchSpan:
     value: Any
     start: int
     end: int
+
+
+@dataclass(frozen=True)
+class QuestionAnalysis:
+    """All components derived from parsing a question — computed in one pass."""
+    labels: list[str]
+    relevant_context: str
 
 
 class SchemaDictionary:
@@ -239,64 +260,38 @@ class SchemaDictionary:
         normalized = self.normalize_text(text)
         matches: list[MatchSpan] = []
         for term, value in terms.items():
-            for match in re.finditer(rf"\b{re.escape(term)}\b", normalized):
-                matches.append(MatchSpan(kind=kind, term=term, value=value, start=match.start(), end=match.end()))
+            for m in re.finditer(rf"\b{re.escape(term)}\b", normalized):
+                matches.append(MatchSpan(kind=kind, term=term, value=value, start=m.start(), end=m.end()))
         return matches
 
-    def _spans_overlap(self, a: MatchSpan, b: MatchSpan) -> bool:
+    @staticmethod
+    def _spans_overlap(a: MatchSpan, b: MatchSpan) -> bool:
         return a.start < b.end and b.start < a.end
-
-    def _property_term_map(self) -> dict[str, dict]:
-        term_map: dict[str, dict] = {}
-        for mapping in PROPERTY_MAPPINGS:
-            for term in mapping["terms"]:
-                term_map[term] = mapping
-        return term_map
-
-    def _quantity_term_map(self) -> dict[str, dict]:
-        term_map: dict[str, dict] = {}
-        for mapping in QUANTITY_MAPPINGS:
-            for term in mapping["terms"]:
-                term_map[term] = mapping
-        return term_map
 
     def find_element_labels(self, question: str) -> list[str]:
         normalized = self.normalize_text(question)
         element_matches = self._find_matches(normalized, ELEMENT_LABEL_MAP, kind="element")
-        blocked_spans = (
-            self._find_matches(normalized, self._quantity_term_map(), kind="quantity")
-            + self._find_matches(normalized, self._property_term_map(), kind="property")
+        blocked = (
+            self._find_matches(normalized, _PROPERTY_TERM_MAP, kind="property")
+            + self._find_matches(normalized, _QUANTITY_TERM_MAP, kind="quantity")
         )
-        valid = [
-            m for m in element_matches
-            if not any(self._spans_overlap(m, b) for b in blocked_spans)
-        ]
-        valid_sorted = sorted(valid, key=lambda m: (m.start, -len(m.term)))
+        valid = sorted(
+            (m for m in element_matches if not any(self._spans_overlap(m, b) for b in blocked)),
+            key=lambda m: (m.start, -len(m.term)),
+        )
         labels: list[str] = []
-        for match in valid_sorted:
+        for match in valid:
             if match.value not in labels:
                 labels.append(match.value)
         return labels
 
     def find_element_label(self, question: str) -> Optional[str]:
-        normalized = self.normalize_text(question)
-        element_matches = self._find_matches(normalized, ELEMENT_LABEL_MAP, kind="element")
-        blocked_spans = (
-            self._find_matches(normalized, self._quantity_term_map(), kind="quantity")
-            + self._find_matches(normalized, self._property_term_map(), kind="property")
-        )
-        valid = [
-            m for m in element_matches
-            if not any(self._spans_overlap(m, b) for b in blocked_spans)
-        ]
-        if not valid:
-            return None
-        best = sorted(valid, key=lambda m: (m.start, -len(m.term)))[0]
-        return best.value
+        labels = self.find_element_labels(question)
+        return labels[0] if labels else None
 
     def find_property_mapping(self, question: str) -> Optional[dict]:
         normalized = self.normalize_text(question)
-        for mapping in sorted(PROPERTY_MAPPINGS, key=lambda m: max(len(t) for t in m["terms"]), reverse=True):
+        for mapping in _PROPERTY_MAPPINGS_SORTED:
             for term in mapping["terms"]:
                 if re.search(rf"\b{re.escape(term)}\b", normalized):
                     return mapping
@@ -304,7 +299,7 @@ class SchemaDictionary:
 
     def find_quantity_mapping(self, question: str) -> Optional[dict]:
         normalized = self.normalize_text(question)
-        for mapping in sorted(QUANTITY_MAPPINGS, key=lambda m: max(len(t) for t in m["terms"]), reverse=True):
+        for mapping in _QUANTITY_MAPPINGS_SORTED:
             for term in mapping["terms"]:
                 if re.search(rf"\b{re.escape(term)}\b", normalized):
                     return mapping
@@ -312,17 +307,32 @@ class SchemaDictionary:
 
     def find_material_terms(self, question: str) -> list[str]:
         normalized = self.normalize_text(question)
-        return [
-            term for term in MATERIAL_TERMS
-            if re.search(rf"\b{re.escape(term)}\b", normalized)
-        ]
+        return [t for t in MATERIAL_TERMS if re.search(rf"\b{re.escape(t)}\b", normalized)]
 
-    def get_relevant_context(self, question: str) -> str:
-        label = self.find_element_label(question)
+    def analyse_question(self, question: str) -> QuestionAnalysis:
+        """Parse a question once and return all derived components."""
+        labels = self.find_element_labels(question)
         prop = self.find_property_mapping(question)
         qty = self.find_quantity_mapping(question)
         materials = self.find_material_terms(question)
+        context = self._build_relevant_context(
+            label=labels[0] if labels else None,
+            prop=prop,
+            qty=qty,
+            materials=materials,
+        )
+        return QuestionAnalysis(labels=labels, relevant_context=context)
 
+    def get_relevant_context(self, question: str) -> str:
+        return self.analyse_question(question).relevant_context
+
+    def _build_relevant_context(
+        self,
+        label: Optional[str],
+        prop: Optional[dict],
+        qty: Optional[dict],
+        materials: list[str],
+    ) -> str:
         lines: list[str] = ["[Schema hints for this question]"]
 
         if label:
@@ -366,14 +376,16 @@ class SchemaDictionary:
         if not (prop or qty or materials):
             lines.append("No specific property/quantity/material filter detected.")
 
-        lines.append("")
-        lines.append("Relationship reference:")
-        lines.append("  (Storey)-[:CONTAINS]->(Element)")
-        lines.append("  (Element)-[:HAS_PROPERTY]->(Property)   # Property.name, Property.value")
-        lines.append("  (Element)-[:HAS_QUANTITY]->(Quantity)   # Quantity.name, Quantity.value, Quantity.unit")
-        lines.append("  (Element)-[:HAS_MATERIAL]->(Material)   # Material.name")
-        lines.append("  (Element)-[:HAS_OPENING]->(Opening)")
-        lines.append("  (Space)-[:BOUNDED_BY]->(Wall)")
+        lines += [
+            "",
+            "Relationship reference:",
+            "  (Storey)-[:CONTAINS]->(Element)",
+            "  (Element)-[:HAS_PROPERTY]->(Property)   # Property.name, Property.value",
+            "  (Element)-[:HAS_QUANTITY]->(Quantity)   # Quantity.name, Quantity.value, Quantity.unit",
+            "  (Element)-[:HAS_MATERIAL]->(Material)   # Material.name",
+            "  (Element)-[:HAS_OPENING]->(Opening)",
+            "  (Space)-[:BOUNDED_BY]->(Wall)",
+        ]
 
         return "\n".join(lines)
 
