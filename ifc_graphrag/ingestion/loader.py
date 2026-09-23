@@ -285,7 +285,9 @@ if __name__ == "__main__":
         loader.create_indexes()
         loader.load_graph(graph_data)
 
-        cache_path = Path(".schema_cache.json")
+        from ifc_graphrag.query.schema_retriever import schema_cache_path
+
+        cache_path = schema_cache_path(cfg.neo4j_database)
         if cache_path.exists():
             cache_path.unlink()
             print("Schema cache cleared.")

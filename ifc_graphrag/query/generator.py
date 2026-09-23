@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from neo4j import Driver
 
+from ifc_graphrag.config import resolve_llm
 from ifc_graphrag.constants import RELATIONSHIP_TYPES
 
 load_dotenv()
@@ -29,12 +30,15 @@ class LLMQueryGenerator:
         temperature: float = 0.0,
         driver: Optional[Driver] = None,
         database: str = "neo4j",
+        system_prompt: Optional[str] = None,
     ):
-        self.model = model or os.getenv("LLM_MODEL", "llama-3.1-8b-instant")
-        self.base_url = base_url or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
-        self.api_key = api_key or os.getenv("LLM_API_KEY")
+        self._custom_system_prompt = system_prompt
+        # Pre-check only (QueryValidator is authoritative); engines on other
+        # schemas replace this with their live relationship types.
+        self.allowed_relationships = set(RELATIONSHIP_TYPES)
+        self.model, self.base_url, self.api_key = resolve_llm(model, base_url, api_key)
         if not self.api_key:
-            raise ValueError("LLM_API_KEY environment variable is not set.")
+            raise ValueError("No LLM API key is set (LLM_API_KEY / GROQ_API_KEY).")
         self.temperature = temperature
         self.driver = driver
         self.database = database
@@ -202,7 +206,7 @@ class LLMQueryGenerator:
                     "role": "user",
                     "content": (
                         f"That query is invalid: {e}\n"
-                        f"Schema context:{schema_context}"
+                        f"Schema context:{schema_context}\n"
                         "Rewrite the query using only the schema context. Return only Cypher."
                     ),
                 })
@@ -210,6 +214,8 @@ class LLMQueryGenerator:
         raise ValueError(f"Failed to generate valid Cypher after {max_retries} attempts: {last_error}")
 
     def _system_prompt(self) -> str:
+        if self._custom_system_prompt:
+            return self._custom_system_prompt
         return """
         You are a Cypher query generator for a Neo4j graph built from IFC building data.
         Return exactly one read-only Cypher query. No markdown, no explanation.
@@ -324,7 +330,7 @@ class LLMQueryGenerator:
         for rel_group in re.findall(r"\[[^\]]*:\s*([A-Z_|\s]+)\]", cypher.upper()):
             for rel in re.split(r"\s*\|\s*", rel_group):
                 rel = rel.strip()
-                if rel and rel not in RELATIONSHIP_TYPES:
+                if rel and rel not in self.allowed_relationships:
                     raise ValueError(f"Generated Cypher uses unknown relationship type: {rel}\n\n{cypher}")
 
         if "RETURN" not in cypher.upper():

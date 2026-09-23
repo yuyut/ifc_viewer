@@ -28,6 +28,12 @@ _QUERY_CONVENTIONS = (
 )
 
 
+def schema_cache_path(database: str) -> Path:
+    """Per-database schema cache file, e.g. .schema_cache.c4-ifc.json."""
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in database)
+    return Path(f".schema_cache.{safe}.json")
+
+
 @dataclass
 class SchemaSnapshot:
     """All schema data fetched from the live graph, used for prompt context and caching."""
@@ -77,7 +83,9 @@ class SchemaRetriever:
     ):
         self.driver = driver
         self.database = database
-        self._cache_path = cache_path or Path(".schema_cache.json")
+        # One cache file per database: a shared file let one database's
+        # schema (e.g. sem_* fields) leak into prompts for another.
+        self._cache_path = cache_path or schema_cache_path(database)
         self._cache_ttl = cache_ttl
         self._snap = SchemaSnapshot()
 
@@ -141,6 +149,8 @@ class SchemaRetriever:
             if not self._cache_path.exists():
                 return False
             data = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            if data.get("database") != self.database:
+                return False
             if time.time() - data.get("cached_at", 0) > self._cache_ttl:
                 return False
             self._snap = SchemaSnapshot.from_dict(data)
@@ -150,7 +160,7 @@ class SchemaRetriever:
 
     def _save_cache(self) -> None:
         try:
-            data = {"cached_at": time.time(), **self._snap.to_dict()}
+            data = {"cached_at": time.time(), "database": self.database, **self._snap.to_dict()}
             self._cache_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except Exception:
             pass

@@ -1,0 +1,88 @@
+@prefix sh:   <http://www.w3.org/ns/shacl#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex:   <https://example.org/scheme/tier1#> .
+
+# =============================================================================
+# Tier-1 (portable) reachability rules.
+#
+# These shapes only use data that project_to_rdf.py projects by default:
+# ex:connectedTo topology and the derived ex:*SystemMember classes
+# (materialized from IfcDistributionSystem.PredefinedType at projection
+# time - see project_to_rdf.py::project_tier1). No Tier-2 / project-specific
+# Pset data is referenced here.
+#
+# Rule: a member of a system with predefinedType X must be able to reach,
+# via zero-or-more ex:connectedTo hops, an element that is a member of a
+# system with predefinedType Y (e.g. DRAINAGE fixtures must reach a VENT).
+#
+# To add another (X -> Y) pair: copy the three shapes below and substitute
+# the class names (ex:<X>SystemMember / ex:<Y>SystemMember), where <X>/<Y>
+# are the PredefinedType values capitalized (DRAINAGE -> Drainage).
+#
+# --- Severity split (why two shapes, not one) -------------------------------
+# A single pass/fail check cannot tell "genuinely disconnected from the
+# vent system" apart from "this element was never port-connected in the
+# export, so we can't evaluate the rule at all" - and IFC exports commonly
+# have incomplete port modeling for some elements (e.g. a fixture assigned
+# to a system group but never wired up with ports). Conflating the two
+# would report unverifiable elements as non-compliant (false positives), so
+# they are split into distinct severities:
+#
+#   sh:Violation - element has >=1 ex:connectedTo edge (topology exists)
+#                  but no reachable path to a member of the target system.
+#                  This is a genuine, actionable non-compliance.
+#
+#   sh:Warning   - element has ZERO ex:connectedTo edges. There is not
+#                  enough topology data to evaluate the rule either way.
+#                  This must NOT be treated as a compliance failure.
+# =============================================================================
+
+# --- Reusable building-block shapes (not directly targeted) ----------------
+
+ex:HasAnyTopologyShape
+    a sh:NodeShape ;
+    sh:property [
+        sh:path ex:connectedTo ;
+        sh:minCount 1 ;
+    ] .
+
+ex:ReachesVentMemberShape
+    a sh:NodeShape ;
+    sh:property [
+        sh:path [ sh:zeroOrMorePath ex:connectedTo ] ;
+        sh:qualifiedValueShape [ sh:class ex:VentSystemMember ] ;
+        sh:qualifiedMinCount 1 ;
+    ] .
+
+# Equivalent alternative to ex:ReachesVentMemberShape's path, without relying
+# on the derived ex:VentSystemMember rdf:type - sequences the traversal with
+# the raw ex:memberOfSystem / ex:predefinedType facts instead. Kept here for
+# reference/models that skip the derived-type materialization step; not used
+# by the shapes below since sh:class + sh:targetClass is simpler and is what
+# project_to_rdf.py's materialization step is for.
+#
+# ex:ReachesVentMemberShape_viaRawPath
+#     a sh:NodeShape ;
+#     sh:property [
+#         sh:path ( [ sh:zeroOrMorePath ex:connectedTo ] ex:memberOfSystem ex:predefinedType ) ;
+#         sh:hasValue "VENT" ;
+#     ] .
+
+# --- Targeted shapes ---------------------------------------------------------
+
+ex:DrainageReachesVentShape
+    a sh:NodeShape ;
+    sh:targetClass ex:DrainageSystemMember ;
+    sh:severity sh:Violation ;
+    sh:message "DRAINAGE system member has connectivity data but no path to a VENT system member was found." ;
+    sh:or ( [ sh:not ex:HasAnyTopologyShape ] ex:ReachesVentMemberShape ) .
+
+ex:DrainageTopologyCompletenessShape
+    a sh:NodeShape ;
+    sh:targetClass ex:DrainageSystemMember ;
+    sh:property [
+        sh:path ex:connectedTo ;
+        sh:minCount 1 ;
+        sh:severity sh:Warning ;
+        sh:message "DRAINAGE system member has zero connectedTo edges; topology data is insufficient to evaluate the DRAINAGE->VENT reachability rule. This is a data-completeness gap, not a compliance failure." ;
+    ] .

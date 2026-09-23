@@ -114,15 +114,11 @@ def _ifc_viewer_html(geometry_json: str, global_ids: list[str]) -> str:
 
 
 if _get("driver") is None and _get("connection_error") is None:
-    cfg = Config(
-        neo4j_uri=_cfg("NEO4J_URI", "bolt://localhost:7687"),
-        neo4j_user=_cfg("NEO4J_USER", "neo4j"),
-        neo4j_password=_cfg("NEO4J_PASSWORD", ""),
-        neo4j_database=_cfg("NEO4J_DATABASE", "neo4j"),
-        llm_model=_cfg("LLM_MODEL", "llama-3.1-8b-instant"),
-        llm_base_url=_cfg("LLM_BASE_URL", "https://api.groq.com/openai/v1"),
-        llm_api_key=_cfg("LLM_API_KEY", ""),
-    )
+    # _cfg already checks st.secrets then .env/env with the same (key, default)
+    # signature as os.getenv, so it can drive Config.from_env()'s resolver
+    # directly — this is what keeps GROQ_MODEL/GROQ_API_KEY (not a hardcoded
+    # stale default) as the actual model Streamlit uses.
+    cfg = Config.from_env(getenv=_cfg)
 
     if not cfg.neo4j_password:
         _set("connection_error", "NEO4J_PASSWORD is not set in .env or Streamlit secrets.")
@@ -299,9 +295,8 @@ with tab_ingest:
                 loader.close()
 
                 st.write("**Step 5 / 5** — Clearing schema cache…")
-                cache = Path(".schema_cache.json")
-                if cache.exists():
-                    cache.unlink()
+                from ifc_graphrag.query.schema_retriever import schema_cache_path
+                schema_cache_path(ingest_db).unlink(missing_ok=True)
                 _set("engine", None)
 
                 Path(tmp_path).unlink(missing_ok=True)
@@ -326,11 +321,78 @@ with tab_ingest:
                     pass
 
 
+def _c4_agent_ui(driver, cfg):
+    """C4 IFC graph: multi-step agent over the strict IFC-only graph (c4_graph/)."""
+    from ifc_graphrag.query.agent import MAX_TOOL_CALLS, IFCAgent
+    from ifc_graphrag.query.profile import C4, C4_TEST
+
+    profile = C4
+    if st.checkbox("Use the synthetic test fixture (c4-test) instead — not study evidence", value=False):
+        profile = C4_TEST
+    st.caption(f"Database: `{profile.locked_database}` · IFC content only · at most {MAX_TOOL_CALLS} tool calls")
+
+    question = st.text_input(
+        "Ask a question about the IFC models",
+        placeholder="e.g. Which bathrooms overlap lowered structural slabs?",
+        key="c4_question",
+    )
+    if not st.button("Run agent", disabled=not question, type="primary", key="c4_run"):
+        return
+
+    try:
+        agent = IFCAgent(driver, profile=profile, llm_model=cfg.llm_model,
+                         llm_base_url=cfg.llm_base_url, llm_api_key=cfg.llm_api_key)
+        with st.spinner("Querying the IFC graph…"):
+            result = agent.run(question)
+    except Exception as exc:
+        st.error(str(exc))
+        return
+
+    st.markdown(f"### {result.answer}")
+    emoji = {"high": "🟢", "medium": "🟡", "low": "🔴"}.get(result.confidence, "")
+    st.caption(f"{emoji} {result.confidence} confidence · {result.tool_call_count} tool call(s) · "
+               f"status {result.status}" + (f" · source models: {', '.join(result.source_models)}"
+                                            if result.source_models else ""))
+    if not result.research_evidence:
+        st.warning("Synthetic fixture database — these results are not study evidence.")
+    for w in result.warnings:
+        st.caption(f"⚠️ {w}")
+    for m in result.missing_information:
+        st.caption(f"ℹ️ {m}")
+
+    if result.evidence:
+        with st.expander(f"Evidence ({len(result.evidence)} entities)", expanded=False):
+            st.dataframe([{"step": e.step, "entity_key": e.entity_key, "ifc_class": e.ifc_class,
+                           "name": e.name, "source": e.source_filename or e.source_tag,
+                           "derived": e.derived, **e.relevant_values} for e in result.evidence],
+                         use_container_width=True)
+    with st.expander(f"Tool trace ({result.tool_call_count} call(s), "
+                     f"{result.token_usage.get('prompt_tokens', 0)} prompt tokens)", expanded=False):
+        st.dataframe(result.trace(), use_container_width=True)
+        for s in result.tool_steps:
+            if s.cypher:
+                st.caption(f"Step {s.step} — {s.tool}")
+                st.code(s.cypher, language="cypher")
+    with st.expander("Raw records", expanded=False):
+        for s in result.tool_steps:
+            st.caption(f"Step {s.step}: {s.summary}")
+            st.json(s.records[:50], expanded=False)
+
+    _set("viewer_gids", [e.global_id for e in result.evidence if e.global_id])
+
+
 with tab_query:
     st.header("Natural language query")
 
+    query_mode = st.radio(
+        "Graph", ["General graph", "C4 IFC graph (agent)"], horizontal=True, key="query_mode",
+        help="C4 queries the strict IFC-only graph built by c4_graph/ with a multi-step agent.",
+    )
+
     if driver is None:
         st.warning("Neo4j is not connected (see sidebar).")
+    elif query_mode.startswith("C4"):
+        _c4_agent_ui(driver, cfg)
     else:
         query_db = st.text_input(
             "Target database",

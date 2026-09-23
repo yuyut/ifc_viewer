@@ -1,0 +1,58 @@
+# Sample Pattern-layer YAML, same-floor drainage domain (matches the sample
+# IFC model used by scheme_layer/). Used as a smoke test for yaml_to_cypher.py.
+
+- pattern_id: SFD-001
+  source: "TW consultant workshop deck, slide 14"
+  orientation: rear-vent
+  provenance: consultant_proposal
+  context:
+    building_type: residential
+    floor_type: same-floor drainage
+    code_jurisdiction: TW
+    pipe_diameter_class: standard
+  problem: "Waste pipe penetration through the slab conflicts with the structural beam layout"
+  solution:
+    approach: rear vent stack
+    vent_routing: external wall chase
+    pipe_slope_pct: 2.0
+  alternatives_considered:
+    - option: SFD-002
+      rejected_because: "raised floor void increases finished-floor buildup by 150mm"
+      note: "Rejected during the 2026-06 design workshop; see slide 15"
+  grounded_in: null
+
+- pattern_id: SFD-002
+  source: "TW consultant workshop deck, slide 15"
+  orientation: raised-floor
+  provenance: consultant_proposal
+  context:
+    building_type: residential
+    floor_type: same-floor drainage
+    code_jurisdiction: TW
+    pipe_diameter_class: standard
+  problem: "Waste pipe penetration through the slab conflicts with the structural beam layout"
+  solution:
+    approach: raised floor void
+    vent_routing: internal shaft
+    pipe_slope_pct: 1.5
+  alternatives_considered:
+    - option: SFD-001
+      rejected_because: "external wall chase not permitted on the street-facing facade"
+      note: "Rejected during the 2026-06 design workshop; see slide 14"
+  grounded_in: null
+
+- pattern_id: SFD-003
+  source: "TW building code, Article 12.4"
+  orientation: rear-vent
+  provenance: regulatory_text
+  context:
+    building_type: residential
+    floor_type: same-floor drainage
+    code_jurisdiction: TW
+    pipe_diameter_class: standard
+  problem: "Drainage system members must remain reachable to the vent stack for trap-seal protection"
+  solution:
+    approach: mandatory reachability check
+    checked_by: DrainageTopologyCompletenessShape
+  alternatives_considered: []
+  grounded_in: DrainageTopologyCompletenessShape

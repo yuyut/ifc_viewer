@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Optional
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from ifc_graphrag.config import resolve_llm
+
 if TYPE_CHECKING:
     from ifc_graphrag.query.engine import QueryResult
 
@@ -71,17 +73,19 @@ class AnswerGenerator:
         model: Optional[str] = None,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
+        client=None,
     ):
         self._client: Optional[OpenAI] = None
         self._model: Optional[str] = None
+        self.last_usage: Optional[dict] = None
 
-        resolved_key = api_key or os.getenv("GROQ_API_KEY")
-        if resolved_key:
-            self._model = model or os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
-            self._client = OpenAI(
-                base_url=base_url or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1"),
-                api_key=resolved_key,
-            )
+        resolved_model, resolved_url, resolved_key = resolve_llm(model, base_url, api_key)
+        if client is not None:
+            self._client = client
+            self._model = resolved_model
+        elif resolved_key:
+            self._model = resolved_model
+            self._client = OpenAI(base_url=resolved_url, api_key=resolved_key)
 
     def generate_answer(self, question: str, result: "QueryResult") -> GroundedAnswer:
         missing_information = []
@@ -170,6 +174,103 @@ class AnswerGenerator:
             return text or self._fallback_answer(result)
         except Exception:
             return self._fallback_answer(result)
+
+    # ── multi-step (agent) answers ────────────────────────────────────────────
+
+    def generate_from_steps(self, question: str, steps: list, addendum: str = "") -> GroundedAnswer:
+        """
+        Grounded answer over the results of several tool calls (IFCAgent).
+        `steps` are c4_tools.ToolOutput-like objects (tool, arguments, records,
+        message, error, derived, meta). The LLM sees only those results.
+        """
+        # tool messages only ever report absence / ambiguity ("no X is modelled")
+        missing = [f"{s.tool}: {s.message}" for s in steps if s.message]
+        missing += [f"{s.tool}: {s.error}" for s in steps if s.error]
+        self.last_usage = None
+        answer = self._synthesize_steps(question, steps, addendum) if self._client else None
+        if not answer:
+            answer = self._fallback_steps_answer(steps)
+        return GroundedAnswer(
+            answer=answer,
+            tool_used="agent:" + ",".join(s.tool for s in steps),
+            evidence=[],
+            sources=self._extract_step_sources(steps),
+            confidence=self._steps_confidence(steps),
+            missing_information=missing,
+        )
+
+    @staticmethod
+    def _steps_confidence(steps: list) -> str:
+        with_data = [s for s in steps if s.records and not s.error]
+        if not with_data:
+            return "low"
+        if any(s.tool == "generate_cypher" or s.derived for s in with_data):
+            return "medium"
+        return "high"
+
+    @staticmethod
+    def _extract_step_sources(steps: list) -> list:
+        seen, out = set(), []
+
+        def walk(x):
+            if isinstance(x, dict):
+                f = x.get("source_filename")
+                if f and (f, x.get("source_tag")) not in seen:
+                    seen.add((f, x.get("source_tag")))
+                    out.append(SourceRef(file=f, revision=None, project_id=x.get("source_tag")))
+                for v in x.values():
+                    walk(v)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v)
+        for s in steps:
+            walk(s.records)
+        return out
+
+    def _synthesize_steps(self, question: str, steps: list, addendum: str) -> Optional[str]:
+        parts = [f"Question: {question}"]
+        for i, s in enumerate(steps, 1):
+            recs = s.records[:_MAX_RECORDS_IN_PROMPT]
+            block = [f"Step {i}: {s.tool} arguments={json.dumps(s.arguments, ensure_ascii=False, default=str)}",
+                     f"derived={s.derived} rows={len(s.records)}{' (truncated)' if s.truncated else ''}"]
+            if s.meta:
+                block.append("notes: " + json.dumps(s.meta, ensure_ascii=False, default=str))
+            if s.message:
+                block.append(f"message: {s.message}")
+            if s.error:
+                block.append(f"error: {s.error}")
+            block.append("data: " + json.dumps(recs, ensure_ascii=False, default=str))
+            if len(s.records) > len(recs):
+                block.append(f"({len(s.records) - len(recs)} more row(s) not shown)")
+            parts.append("\n".join(block))
+        system = _SYSTEM_PROMPT + ("\n\n" + addendum if addendum else "")
+        try:
+            response = self._client.chat.completions.create(
+                model=self._model, temperature=0.0,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": "\n\n".join(parts)}],
+            )
+            usage = getattr(response, "usage", None)
+            if usage is not None:
+                self.last_usage = {"prompt_tokens": getattr(usage, "prompt_tokens", None),
+                                   "completion_tokens": getattr(usage, "completion_tokens", None)}
+            return (response.choices[0].message.content or "").strip() or None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _fallback_steps_answer(steps: list) -> str:
+        if not steps:
+            return "No data was retrieved, so the question cannot be answered from the graph."
+        lines = []
+        for s in steps:
+            if s.error:
+                lines.append(f"{s.tool}: failed ({s.error})")
+            elif not s.records:
+                lines.append(f"{s.tool}: no data ({s.message or 'empty result'})")
+            else:
+                lines.append(f"{s.tool}: {len(s.records)} record(s)" + (" [derived from geometry]" if s.derived else ""))
+        return "\n".join(lines)
 
     def _fallback_answer(self, result: "QueryResult") -> str:
         if result.error:

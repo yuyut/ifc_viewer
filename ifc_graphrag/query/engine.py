@@ -12,6 +12,7 @@ from neo4j import Driver
 from ifc_graphrag.constants import RELATIONSHIP_TYPES
 from ifc_graphrag.query.answer_generator import AnswerGenerator, GroundedAnswer
 from ifc_graphrag.query.generator import LLMQueryGenerator
+from ifc_graphrag.query.profile import GENERAL, QueryProfile
 from ifc_graphrag.query.validator import QueryValidator, ValidationResult
 from ifc_graphrag.query.schema_dictionary import SchemaDictionary
 from ifc_graphrag.query.schema_retriever import SchemaRetriever
@@ -69,9 +70,12 @@ class QueryEngine:
         llm_model: Optional[str] = None,
         llm_base_url: Optional[str] = None,
         llm_api_key: Optional[str] = None,
+        profile: QueryProfile = GENERAL,
     ):
         self.driver = driver
-        self.database = database
+        self.profile = profile
+        self.database = profile.resolve_database(database)
+        database = self.database
         self._max_validation_retries = 3
 
         self._schema_dict = SchemaDictionary()
@@ -88,15 +92,10 @@ class QueryEngine:
             api_key=llm_api_key,
             driver=driver,
             database=database,
+            system_prompt=profile.cypher_system_prompt,
         )
-        self._validator = QueryValidator(
-            allowed_labels=self._retriever.get_allowed_labels() | self._schema_dict.get_all_allowed_labels(),
-            allowed_relationships=self._retriever.get_allowed_relationships() | self._schema_dict.get_all_allowed_relationships(),
-            allowed_property_names=self._retriever.get_known_property_names(),
-            allowed_quantity_names=self._retriever.get_known_quantity_names(),
-            driver=driver,
-            database=database,
-        )
+        self._validator = QueryValidator(driver=driver, database=database)
+        self._sync_validator()
 
     @staticmethod
     @contextmanager
@@ -107,17 +106,25 @@ class QueryEngine:
         print(f"{time.perf_counter() - t0:.2f}s")
 
     def _sync_validator(self) -> None:
-        """Keep validator label/relationship sets in sync with the live schema snapshot."""
-        self._validator.allowed_labels = (
-            self._retriever.get_allowed_labels() | self._schema_dict.get_all_allowed_labels()
-        )
-        self._validator.allowed_relationships = (
-            self._retriever.get_allowed_relationships() | self._schema_dict.get_all_allowed_relationships()
-        )
+        """Keep validator label/relationship sets in sync with the live schema snapshot.
+        Profiles without the static SchemaDictionary (C4) allow only what exists in their database."""
+        labels = self._retriever.get_allowed_labels()
+        rels = self._retriever.get_allowed_relationships()
+        if self.profile.use_schema_dictionary:
+            labels |= self._schema_dict.get_all_allowed_labels()
+            rels |= self._schema_dict.get_all_allowed_relationships()
+        self._validator.allowed_labels = labels
+        self._validator.allowed_relationships = rels
+        if not self.profile.use_schema_dictionary:
+            self._generator.allowed_relationships = set(rels)
         self._validator.allowed_property_names = self._retriever.get_known_property_names()
         self._validator.allowed_quantity_names = self._retriever.get_known_quantity_names()
 
     def run(self, question: str) -> QueryResult:
+        if self.profile.schema_context is not None:
+            raise ValueError(
+                f"QueryEngine.run() routes with the general-graph tools; for profile {self.profile.name} "
+                "use ifc_graphrag.query.agent.IFCAgent.")
         print(f"\nQ: {question}")
         t_start = time.perf_counter()
         self._sync_validator()
@@ -329,17 +336,29 @@ class QueryEngine:
 
     # ── LLM-Cypher fallback (unchanged pipeline, minus intent-driven branching) ──
 
+    def run_generated_cypher(self, question: str) -> QueryResult:
+        """The LLM-Cypher fallback on its own (generate -> validate -> execute),
+        using this engine's profile for schema context and prompt."""
+        self._sync_validator()
+        return self._run_llm_cypher(question)
+
     def _run_llm_cypher(self, question: str) -> QueryResult:
         with self._step("schema"):
-            analysis = self._schema_dict.analyse_question(question)
-            relevant_labels = set(analysis.labels) or None
-            schema_context = self._retriever.get_context(
-                question, intent=None, relevant_labels=relevant_labels
-            )["schema"]
-            combined_context = self._build_context(schema_context, analysis.relevant_context)
+            if self.profile.schema_context is not None:
+                combined_context = (
+                    self.profile.schema_context(self.driver, self.database, question)
+                    + "\n\nNo structured tool matched this question directly — generate Cypher directly."
+                )
+            else:
+                analysis = self._schema_dict.analyse_question(question)
+                relevant_labels = set(analysis.labels) or None
+                schema_context = self._retriever.get_context(
+                    question, intent=None, relevant_labels=relevant_labels
+                )["schema"]
+                combined_context = self._build_context(schema_context, analysis.relevant_context)
 
         with self._step("resolve"):
-            resolved = self._resolve_for_query(question)
+            resolved = self._resolve_for_query(question) if self.profile.resolve_db_values else {}
         if resolved:
             print(f"     → {list(resolved.keys())}")
 

@@ -4,8 +4,12 @@ networkx
 numpy
 openai
 openpyxl
+pyshacl
+pytest
 python-dotenv
+pyyaml
 rank-bm25
+rdflib
 regex
 streamlit
 tqdm

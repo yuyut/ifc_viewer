@@ -1,0 +1,23 @@
+@prefix ex: <https://example.org/scheme/tier1#> .
+@prefix res: <https://example.org/scheme/resource/> .
+
+# Case A: has topology, but the reachable set never includes a VENT member
+# -> expect exactly one sh:Violation.
+res:testA a ex:DrainageSystemMember ;
+    ex:globalId "testA" ;
+    ex:connectedTo res:testB .
+res:testB a ex:IfcElement ;
+    ex:globalId "testB" ;
+    ex:connectedTo res:testA .
+
+# Case C: has topology and reaches a VENT member -> expect no findings.
+res:testC a ex:DrainageSystemMember ;
+    ex:globalId "testC" ;
+    ex:connectedTo res:testD .
+res:testD a ex:VentSystemMember ;
+    ex:globalId "testD" ;
+    ex:connectedTo res:testC .
+
+# Case E: zero connectedTo edges -> expect exactly one sh:Warning, no Violation.
+res:testE a ex:DrainageSystemMember ;
+    ex:globalId "testE" .

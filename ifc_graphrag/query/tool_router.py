@@ -8,6 +8,7 @@ from typing import Any, Optional
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from ifc_graphrag.config import resolve_llm
 from ifc_graphrag.constants import RELATIONSHIP_TYPES
 from ifc_graphrag.query.schema_retriever import SchemaRetriever
 
@@ -96,13 +97,10 @@ class ToolRouter:
         self._client: Optional[OpenAI] = None
         self._model: Optional[str] = None
 
-        resolved_key = api_key or os.getenv("GROQ_API_KEY")
+        resolved_model, resolved_url, resolved_key = resolve_llm(model, base_url, api_key)
         if resolved_key:
-            self._model = model or os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
-            self._client = OpenAI(
-                base_url=base_url or os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1"),
-                api_key=resolved_key,
-            )
+            self._model = resolved_model
+            self._client = OpenAI(base_url=resolved_url, api_key=resolved_key)
 
     def select_tool(self, question: str) -> ToolCall:
         if self._client is None:

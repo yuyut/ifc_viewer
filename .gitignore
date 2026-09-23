@@ -3,9 +3,12 @@
 .venv/
 __pycache__/
 *.pyc
-.schema_cache.json
+.schema_cache*.json
 data/*
 Microsoft/
 Thumbs.db
 *.ifc
 !data/ifc_sample.ifc
+scheme_layer/output/*
+neo4j/data/
+neo4j/logs/
